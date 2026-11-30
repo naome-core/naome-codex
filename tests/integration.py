@@ -146,7 +146,7 @@ def main():
         assert responses[0]["result"]["serverInfo"]["version"] == manifest["version"]
         descriptors = {item["name"]: item for item in responses[1]["result"]["tools"]}
         assert descriptors.keys() == {
-            "create_project", "research_status", "select_lab",
+            "create_project", "research_status", "select_lab", "resume_research",
             "lookup_research", "inspect_research", "assess_research", "capture_research", "retry_research_delivery",
         }
         assert descriptors["lookup_research"]["annotations"]["readOnlyHint"] is True
@@ -246,7 +246,8 @@ def main():
         recent_result = call_tool("list_recent_research", reader, limit=10)
         assert not recent_result["isError"], recent_result
         recent = json.loads(recent_result["content"][0]["text"])
-        assert recent_result == call_tool("lookup_research", reader, limit=10, display=True)
+        displayed = call_tool("lookup_research", reader, limit=10, display=True)
+        assert all(displayed[key] == recent_result[key] for key in ("structuredContent", "_meta"))
         assert recent_result["structuredContent"] == recent
         assert recent_result["_meta"] == {"naome/research-details": {
             record: {"summary": summary.strip(), "sources": sources, "linked_records": [origin]},
@@ -263,7 +264,7 @@ def main():
         }
         assert summary.strip() not in json.dumps(recent)
         assert sources[0] not in json.dumps(recent)
-        background = call_tool("lookup_research", reader)
+        background = call_tool("lookup_research", reader, detail="full")
         assert set(background) == {"isError", "content"} and not background["isError"]
         lookup, = json.loads(background["content"][0]["text"])["records"]
         assert (lookup["record_id"], lookup["summary"], lookup["sources"], lookup["linked_records"]) == (
@@ -316,7 +317,7 @@ def main():
         search = call_tool("search_research", reader, query=other_record, **other_target)["structuredContent"]
         assert search == call_tool("lookup_research", reader, query=other_record, display=True, **other_target)["structuredContent"]
         assert search["project"] == "other-research" and search["hits"][0]["record_id"] == other_record
-        background = call_tool("lookup_research", reader, query=other_record, **other_target)
+        background = call_tool("lookup_research", reader, query=other_record, detail="full", **other_target)
         assert set(background) == {"isError", "content"} and not background["isError"]
         assert json.loads(background["content"][0]["text"]) == search
         failed, body = tool("search_research", reader, query=record, **other_target)
@@ -358,7 +359,7 @@ def main():
         assert hook("PostToolUse", linked, "reader-session", **event) == {}
         quiet = call_tool("inspect_research", hook_token, tool_call_id="linked")
         quiet_record = json.loads(quiet["content"][0]["text"])
-        assert quiet_record["fields"]["tool_call_id"] == "linked"
+        assert quiet_record["tool_call_id"] == "linked" and quiet_record["execution_status"] == "succeeded"
         assert call_tool("inspect_research", other_token, tool_call_id="linked")["isError"]
         failed = hook("PostToolUse", linked, "reader-session", **{**event, "tool_use_id": "failure",
                                                                    "tool_response": {"exit_code": 1}})

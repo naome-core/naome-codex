@@ -150,10 +150,18 @@ def research_fields(category, arguments, inputs, summary):
             raise ValueError("Correction coverage requires a source-version and evidence.")
         fields["coverage"] = coverage(arguments["coverage"])
     if category in {"observation", "measurement", "result"} and not (
-        arguments["sources"] or roles.intersection(SUPPORT_ROLES | {"references"})
+        arguments["sources"] or "measurement_file" in arguments or roles.intersection(SUPPORT_ROLES | {"references"})
     ):
         raise ValueError("Observations, measurements and results need evidence references.")
     return fields
+
+
+def execution_status(fields):
+    if fields.get("isError") is True or type(fields.get("exit_code")) is int and fields["exit_code"] != 0:
+        return "failed"
+    if fields.get("isError") is False or type(fields.get("exit_code")) is int:
+        return "succeeded"
+    return "unknown"
 
 
 def reading_value(document):

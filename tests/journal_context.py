@@ -19,7 +19,7 @@ def run(root, disconnected):
         lab.rename(root / "disconnected")
 
     def capture(category, title):
-        return value(env, "capture_research", binding_token=token, category=category, title=title,
+        return value(env, "capture_research", binding_token=token, detail="full", category=category, title=title,
                      summary=title, sources=["Calibration log"])
 
     callback = {"hook_event_name": "PostToolUse", "cwd": str(work), "session_id": "study-chat", "turn_id": "first",
@@ -50,11 +50,11 @@ def run(root, disconnected):
                              (o_a, {"question": q_a, "plan": m_a}), (o_b, {"question": q_b, "plan": m_b}),
                              (callback_id, {"question": q_a, "plan": m_a})):
         native = cli(lab, "show", head, record)
-        receipt = value(env, "inspect_research", binding_token=token, record_id=record)
+        receipt = value(env, "inspect_research", binding_token=token, view="record", record_id=record)
         assert {edge["role"]: edge["target"] for edge in native["inputs"]} == expected
         assert {edge["role"]: edge["target"] for edge in receipt["inputs"]} == expected
         assert len(expected) == len(receipt["inputs"]) == len(native["inputs"])
-    dependents = value(env, "inspect_research", binding_token=token, record_id=m_a)["dependents"]
+    dependents = value(env, "inspect_research", binding_token=token, view="record", record_id=m_a)["dependents"]
     assert {row["record_id"] for row in dependents} == {callback_id, o_a}
 
 

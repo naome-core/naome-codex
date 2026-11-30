@@ -12,6 +12,18 @@
         ]
       }
     ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I -X utf8 -c \"import os,runpy,sys; sys.path.insert(0,os.environ['PLUGIN_ROOT']); runpy.run_module('entry',run_name='__main__')\" hook",
+            "statusMessage": "Bind the tool call to its NAOME research question and plan",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "hooks": [

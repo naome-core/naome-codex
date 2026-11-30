@@ -93,7 +93,7 @@ def main():
         assert "Use select_lab" in value(env, "record_research", error=True, binding_token=unselected,
                                         category="hypothesis", title="Needs a lab", summary="No default.", sources=[])
         value(env, "select_lab", binding_token=unselected, lab="B", remember=True)
-        lookup = value(env, "inspect_research", binding_token=unselected, tool_call_id="late")
+        lookup = value(env, "inspect_research", binding_token=unselected, tool_call_id="late", view="record")
         assert lookup["fields"]["codex_turn"] == "two" and lookup["lab"] == "B"
         _, remembered = prompt(env, workspace, session, "five")
         assert "selected lab B" in remembered

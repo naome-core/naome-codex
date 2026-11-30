@@ -135,7 +135,7 @@ def main():
         settings["nao"] = str(NAO)
         configure()
         token, _ = prompt(env, workspace, "graph", "two")
-        last = value(env, "lookup_research", binding_token=token)["records"][0]
+        last = value(env, "lookup_research", binding_token=token, detail="full")["records"][0]
         assert last["title"] == "Queued claim" and link("question", other_q) in last["inputs"]
         method = record("method", "New turn without an active question")
         assert not inspect(method)["linked_records"]

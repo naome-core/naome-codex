@@ -145,7 +145,10 @@ def main():
                 assert "search_scope" in call(token, approved)["content"][0]["text"]
                 del lab_a_settings["search_scope"]
                 configure()
-                peer = value(env, "inspect_research", binding_token=token, record_id=approved)
+                preview = value(env, "inspect_research", binding_token=token, record_id=approved)
+                assert preview["summary"].startswith("Detector readings") and "fields" not in preview
+                assert "summary" in preview["available_fields"] and foreign not in json.dumps(preview)
+                peer = value(env, "inspect_research", binding_token=token, record_id=approved, view="record")
                 assert peer["source"] == "protocol_snapshot" and (peer["scope"], peer["head"]) == ("calibration", head_a)
                 assert peer["fields"]["summary"].startswith("Detector readings") and peer["linked_records"] == [control]
                 assert peer["limited_coverage"] and foreign not in json.dumps(peer)

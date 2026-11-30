@@ -52,7 +52,7 @@ def verify(codex, work):
                 expected[event[:1].lower() + event[1:]] = (handler["command"], handler["statusMessage"])
             assert actual == expected, actual
             titles = {title.strip() for _, title in actual.values() if title}
-            assert "" not in titles and len(titles) == len(actual) == 4, actual
+            assert "" not in titles and len(titles) == len(actual) == 5, actual
             server, = request(3, "mcpServerStatus/list", {"serverName": "naome"})["data"]
             assert server["pluginId"] == PLUGIN and server["serverInfo"]["version"] == version, server
             assert {"create_project", "lookup_research", "capture_research"} <= set(server["tools"]), server

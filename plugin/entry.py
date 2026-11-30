@@ -9,10 +9,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+from acquisition import read_measurement_file
+from agent_view import recent_view, record_view, search_view, write_view
+from study import begin_tool, resume_study
 from archive_search import MAX_HITS, MODES, QUERY_LIMIT, SearchSession, recheck_review, search_research
 from bridge import Bridge, DeliveryError, digest, encode
 from claim_review import assess, validate_replacement
-from evidence import checked_statement, reading_value, COVERAGE_SCHEMA, ID, KINDS, RESEARCH_FIELDS, record_details, research_fields, research_inputs
+from evidence import execution_status, measurement, checked_statement, reading_value, COVERAGE_SCHEMA, ID, KINDS, RESEARCH_FIELDS, record_details, research_fields, research_inputs
 from project import PROJECT, create_project
 from research_view import inspect_research
 from research_card import (
@@ -33,7 +36,10 @@ READ_TARGET = {
 }
 SEARCH_QUERY = {"type": "string", "maxLength": QUERY_LIMIT,
                 "description": "A question, keywords, or a complete record ID."}
+DETAIL = {"enum": ["compact", "full"], "default": "compact"}
 RECORD_FIELDS = {
+    "detail": DETAIL,
+    "measurement_file": {"type": "string", "description": "Read a measurement JSON file relative to this turn's working directory."},
     **TOKENS, **RESEARCH_FIELDS, "display": {"type": "boolean", "default": False},
     "category": {"type": "string", "enum": list(KINDS)},
     "title": {"type": "string", "maxLength": 180},
@@ -67,25 +73,28 @@ TOOLS = [
              "project": {"type": "string", "pattern": f"^{PROJECT}$",
                          "description": "A short lowercase name for the new project and its folder."},
          }, ["project"]),
-    tool("research_status", "Show pending archive writes for the selected lab and across this chat.",
+    tool("research_status", "Show queued writes, reviews and unmatched tool starts.",
          TOKENS, ["binding_token"], annotations=READ_ONLY),
     tool("select_lab", "Select a lab within this workspace project before recording evidence in this turn. "
          "Set remember only when the user wants it as this chat's default lab.",
          {**TOKENS, "lab": LAB, "remember": {"type": "boolean", "default": False}},
          ["binding_token", "lab"], annotations={"readOnlyHint": False, "openWorldHint": False}),
+    tool("resume_research", "Use a confirmed question and optionally its plan from this chat and lab for this turn.",
+         {**TOKENS, "question": {"type": "string"}, "plan": {"type": "string"}},
+         ["binding_token", "question"], annotations=RECORD_ANNOTATIONS),
     tool("lookup_research", "Read recent receipts or search an approved snapshot. Set display for a card. Exact IDs need no model.",
          {
-             **TOKENS, **READ_TARGET, "query": SEARCH_QUERY, "mode": {"type": "string", "enum": list(MODES)},
+             **TOKENS, **READ_TARGET, "detail": DETAIL, "query": SEARCH_QUERY, "mode": {"type": "string", "enum": list(MODES)},
              "display": {"type": "boolean", "default": False},
              "limit": {"type": "integer", "minimum": 1, "maximum": MAX_HITS,
                        "description": "Maximum results. Defaults to one for recent records or five for snapshot search."},
          }, ["binding_token"], _meta=TOOL_META, annotations=READ_ONLY),
-    tool("inspect_research", "Inspect live records or live_impact. Question and impact views use the approved snapshot.",
+    tool("inspect_research", "Read a summary or use view=record for full provenance. Question and impact use the approved snapshot.",
          {**TOKENS, **READ_TARGET, "record_id": {"type": "string"},
           "tool_call_id": {"type": "string", "description": "Tool event in this chat and lab."},
-          "view": {"enum": ["record", "question", "impact", "live_impact"], "default": "record"}},
+          "view": {"enum": ["summary", "record", "question", "impact", "live_impact"], "default": "summary"}},
          ["binding_token"], annotations=READ_ONLY),
-    tool("capture_research", "Record research quietly. Set display for a card. Supply title and summary except for checked claims.",
+    tool("capture_research", "Record research quietly. Set display for a card. File measurements and checked claims generate their own text.",
          RECORD_FIELDS, RECORD_REQUIRED, _meta=TOOL_META, annotations=RECORD_ANNOTATIONS),
     tool("assess_research", "Recheck a confirmed claim and replay a native receipt for supported measurement profiles.",
          {**TOKENS, "record_id": {"type": "string"}}, ["binding_token", "record_id"], annotations=RECORD_ANNOTATIONS),
@@ -114,9 +123,18 @@ def do_tool(name, arguments, search):
             "UserPromptSubmit hook. If it was missing, review the Naome hooks in Codex Settings → Hooks "
             "and send a new message from the enrolled workspace."
         )
+    if name == "resume_research":
+        return tool_result(resume_study(bridge, binding, arguments))
+    agent_tool = name in {"lookup_research", "capture_research"}
+    compact = agent_tool
+    if agent_tool:
+        arguments = dict(arguments)
+        detail = arguments.pop("detail", "compact")
+        if detail not in ("compact", "full"):
+            raise ValueError("Use compact or full detail.")
+        compact = detail == "compact"
     display = name != "capture_research"
     if name == "lookup_research":
-        arguments = dict(arguments)
         display = arguments.pop("display", False)
         if type(display) is not bool:
             raise ValueError("display must be a boolean.")
@@ -151,16 +169,24 @@ def do_tool(name, arguments, search):
                    "source": "codex_archive_receipts", "records": bridge.recent_research(target, limit)}
         recheck_review(bridge, target, arguments, search)
         if not display:
-            return tool_result(receipt)
+            return tool_result(recent_view(receipt) if compact else receipt)
         records, details = recent_card_data(receipt["records"])
         reply = tool_result({**receipt, "records": records}, card=bool(records))
+        if agent_tool:
+            reply["content"] = tool_result(recent_view(receipt) if compact else receipt)["content"]
         if details:
             reply["_meta"] = {RECENT_DETAILS_KEY: details}
         return reply
     if name == "search_research":
         result = search_research(bridge, bridge.read_destination(binding, arguments), arguments, search)
-        return tool_result(result, card=display and (bool(result["hits"]) or result["coverage"] != "complete"))
+        reply = tool_result(search_view(result) if compact else result)
+        if display and (result["hits"] or result["coverage"] != "complete"):
+            reply["structuredContent"] = result
+        return reply
     if name == "inspect_research":
+        if arguments.get("view", "summary") == "summary":
+            record = inspect_research(bridge, binding, {**arguments, "view": "record"}, search)
+            return tool_result(record_view(record))
         return tool_result(inspect_research(bridge, binding, arguments, search))
     if name == "retry_research_delivery":
         return tool_result(bridge.flush(binding))
@@ -199,6 +225,17 @@ def do_tool(name, arguments, search):
         if title not in (None, observed["subject"]) or summary not in (None, statement):
             raise ValueError("Omit title and summary on a checked claim. Its statement is generated from the assertion.")
         title, summary = observed["subject"], statement
+    payload = None
+    artifact = None
+    if "measurement_file" in arguments:
+        if category != "measurement":
+            raise ValueError("Only a measurement accepts a measurement file.")
+        payload, acquired, artifact = read_measurement_file(bridge, binding, arguments["measurement_file"])
+        if "measurement" in arguments and measurement(arguments["measurement"]) != acquired:
+            raise ValueError("The supplied measurement differs from its file.")
+        arguments = {**arguments, "measurement": acquired}
+        title = title or acquired.get("quantity") or acquired["gauge"]
+        summary = summary or f"Read from {artifact['file']}."
     if not (isinstance(title, str) and 0 < len(title.strip()) <= 180 and isinstance(summary, str)
             and 0 < len(summary.strip()) <= 6000):
         raise ValueError("Provide a title and summary for this record.")
@@ -206,6 +243,15 @@ def do_tool(name, arguments, search):
     fields = {"summary": summary.strip(), "sources": sources, "recorded_by": "Codex MCP",
               "codex_turn": binding["turn"]}
     scientific = research_fields(category, arguments, inputs, fields["summary"])
+    if artifact:
+        scientific.update(acquisition="workspace_json", artifact=artifact)
+    if category == "measurement":
+        for edge in inputs:
+            source = documents.get(edge["target"])
+            if (source and edge["role"] in {"reading", "occurrence", "evidence", "source-input"}
+                    and source["fields"].get("acquisition") in {"workspace_json", "tool_structured_content"}
+                    and arguments["measurement"] != reading_value(source)):
+                raise ValueError("The measurement differs from the acquired reading. Record a derivation for a transformed value.")
     if assertion is not None:
         scientific["assertion"] = assertion
         if "difference_above" in assertion:
@@ -227,7 +273,7 @@ def do_tool(name, arguments, search):
     event = "research:" + digest(identity)
     cites_measurement = any(doc["fields"].get("category") == "measurement" for doc in documents.values())
     replay_only = category == "claim" and (bool(readings) or cites_measurement) and assertion is None
-    offset = bridge.enqueue(binding, event, category, title, {**fields, **scientific}, inputs, replay_only=replay_only)
+    offset = bridge.enqueue(binding, event, category, title, {**fields, **scientific}, inputs, replay_only=replay_only, payload=payload)
     local = bridge.archive(binding, offset)
     receipt = {"offset": offset, **destination, **bridge.status(binding, offset),
                **{key: value for key, value in local.items() if key == "local_retry"}}
@@ -236,7 +282,7 @@ def do_tool(name, arguments, search):
             receipt.update(bridge.finish_review(binding, receipt["local_record"], category))
         except ERRORS:
             receipt["review_pending"] = True
-    reply = tool_result(receipt)
+    reply = tool_result(write_view(receipt) if compact else receipt)
     if display and receipt["local_record"]:
         details = record_details(local["document"])
         if "review" in receipt:
@@ -277,12 +323,12 @@ def hook(payload):
     turn = payload.get("turn_id")
     if not all(isinstance(value, str) and 0 < len(value) <= 160 for value in (session, turn)):
         return {}
-    if event == "PostToolUse":
+    if event in {"PreToolUse", "PostToolUse"}:
         name, call_id = payload.get("tool_name"), payload.get("tool_use_id")
         if (not isinstance(name, str) or not name or len(name) > 180
                 or not isinstance(call_id, str) or not call_id or len(call_id) > 180):
             return {}
-        if "naome" in name.lower() and "mcp" in name.lower():
+        if name.startswith("mcp__naome__"):
             return {}
     bridge = Bridge()
     cwd = payload.get("cwd")
@@ -292,7 +338,7 @@ def hook(payload):
             bridge.leave_project(session, turn)
             return {}
         try:
-            binding, issue = bridge.begin_turn(project, session, turn)
+            binding, issue = bridge.begin_turn(project, session, turn, cwd)
         except ValueError as error:
             return prompt_context(str(error))
         if not binding:
@@ -302,24 +348,38 @@ def hook(payload):
     binding = bridge.turn_binding(cwd, session, turn)
     if not binding:
         return {}
+    if event == "PreToolUse":
+        begin_tool(bridge, binding, call_id, name)
+        return {}
     if event == "PostToolUse":
         response = payload.get("tool_response")
         fields = {"codex_turn": turn, "tool_call_id": call_id, "tool_name": name,
                   "tool_input_sha256": digest(payload.get("tool_input")),
                   "tool_response_sha256": digest(response), "recorded_by": "Codex PostToolUse"}
+        reading = None
         if isinstance(response, dict):
-            for key in ("exit_code", "isError"):
-                if type(response.get(key)) in (bool, int):
-                    fields[key] = response[key]
+            if type(response.get("exit_code")) is int:
+                fields["exit_code"] = response["exit_code"]
+            if type(response.get("isError")) is bool:
+                fields["isError"] = response["isError"]
+            structured = response.get("structuredContent")
+            if isinstance(structured, dict) and execution_status(fields) != "failed":
+                try:
+                    reading = measurement(structured.get("measurement", structured))
+                except ValueError:
+                    pass  # Other tool schemas remain ordinary hash-only observations.
+        fields["execution_status"] = execution_status(fields)
         key = f"tool:{turn}:{call_id}"
-        offset = bridge.enqueue(binding, key, "observation", "Observed Codex tool completion", fields)
+        offset = bridge.enqueue(binding, key, "observation", "Observed Codex tool completion", fields,
+                                tool_reading=reading)
         local = bridge.archive(binding, offset)
         receipt = local["local_record"]
-        known_status = "exit_code" in fields or "isError" in fields
-        succeeded = known_status and not fields.get("isError") and fields.get("exit_code", 0) == 0
-        if receipt and succeeded and not any(edge["role"] == "question" for edge in local["document"]["inputs"]):
+        saved = local["document"]["fields"]
+        if receipt and fields["execution_status"] == "succeeded" and not any(
+            edge["role"] == "question" for edge in local["document"]["inputs"]
+        ):
             return {}
-        context = f"NAOME observation {receipt}." if receipt else f"NAOME event {key} is in the pending local queue."
+        context = f"NAOME {saved['category']} {receipt}." if receipt else f"NAOME event {key} is in the pending local queue."
         return {"hookSpecificOutput": {
             "hookEventName": event,
             "additionalContext": context,
@@ -331,8 +391,13 @@ def hook(payload):
             bridge.archive(binding, offset, budget=0.8)
         else:
             progress = bridge.flush(binding)
+            messages = []
             if progress["chat_pending_local"] or progress.get("local_retry") or progress.get("chat_pending_reviews"):
-                return {"systemMessage": "NAOME still has local records queued."}
+                messages.append("NAOME still has local records queued.")
+            if progress.get("unmatched_tool_starts"):
+                messages.append(f"NAOME has {progress['unmatched_tool_starts']} tool start(s) without a recorded completion.")
+            if messages:
+                return {"systemMessage": " ".join(messages)}
     return {}
 
 
