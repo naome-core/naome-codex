@@ -43,9 +43,16 @@ def verify(codex, work):
                                       "capabilities": {"experimentalApi": True}})
             host.stdin.write('{"method":"initialized"}\n')
             hooks = request(2, "hooks/list", {"cwds": [str(work)]})["data"][0]["hooks"]
-            actual = {h["eventName"]: h["command"] for h in hooks if h["pluginId"] == PLUGIN and h["enabled"]}
+            actual = {h["eventName"]: (h["command"], h["statusMessage"])
+                      for h in hooks if h["pluginId"] == PLUGIN and h["enabled"]}
             declared = json.loads((package / "hooks/hooks.json").read_bytes())["hooks"]
-            assert actual == {k[:1].lower() + k[1:]: v[0]["hooks"][0]["command"] for k, v in declared.items()}, actual
+            expected = {}
+            for event, groups in declared.items():
+                handler, = groups[0]["hooks"]
+                expected[event[:1].lower() + event[1:]] = (handler["command"], handler["statusMessage"])
+            assert actual == expected, actual
+            titles = {title.strip() for _, title in actual.values() if title}
+            assert "" not in titles and len(titles) == len(actual) == 4, actual
             server, = request(3, "mcpServerStatus/list", {"serverName": "naome"})["data"]
             assert server["pluginId"] == PLUGIN and server["serverInfo"]["version"] == version, server
             assert {"create_project", "lookup_research", "capture_research"} <= set(server["tools"]), server
