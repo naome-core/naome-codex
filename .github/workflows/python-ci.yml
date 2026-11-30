@@ -62,7 +62,7 @@ jobs:
       - name: Install the pinned NAOME Protocol release
         shell: bash
         run: |
-          release=tests/naome-release.json
+          release=plugin/protocol-release.json
           protocol_version=$(jq -er '.protocol_version | strings | select(length > 0)' "$release")
           sha256=$(jq -er '.macos_arm64_sha256 | strings | select(test("^[0-9a-f]{64}$"))' "$release")
           asset="nao-v${protocol_version}-aarch64-apple-darwin.tar.gz"
@@ -76,6 +76,9 @@ jobs:
       - name: Run integration tests
         run: |
           python tests/integration.py
+          python tests/research_graph.py
+          python tests/measurement_review.py
+          python tests/correction_review.py
           python tests/archive_search.py
           python tests/turn_routing.py
           python tests/project_setup.py

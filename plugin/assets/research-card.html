@@ -56,10 +56,10 @@
         show: 'more', hide: 'less', limited: 'Search coverage is limited.',
         indexing: 'The search index is still being built. More results may become available.',
         showAll: count => 'Show all ' + count, showFewer: 'Show fewer',
-        fields: { summary: 'Summary', excerpt: 'Search excerpt', sources: 'Sources', links: 'Linked records',
+        fields: { review: 'Claim review', measurement: 'Measurement', coverage: 'Affected extent', summary: 'Summary', excerpt: 'Search excerpt', sources: 'Sources', links: 'Linked records',
           recordId: 'Record ID', lab: 'Lab', snapshot: 'Search snapshot', location: 'Match location',
           capturedAt: 'Captured' },
-        categories: { question: 'Question', hypothesis: 'Hypothesis', method: 'Method',
+        categories: { measurement: 'Measurement', notice: 'Correction notice', question: 'Question', hypothesis: 'Hypothesis', method: 'Method',
           observation: 'Observation', result: 'Result', limitation: 'Limitation', correction: 'Correction',
           claim: 'Claim', plan: 'Plan', occurrence: 'Occurrence', derivation: 'Derivation' }
       },
@@ -68,10 +68,10 @@
         show: 'mehr', hide: 'weniger', limited: 'Die Suche deckt nur einen Teil der Daten ab.',
         indexing: 'Der Suchindex wird noch aufgebaut. Weitere Treffer können hinzukommen.',
         showAll: count => 'Alle ' + count + ' anzeigen', showFewer: 'Weniger anzeigen',
-        fields: { summary: 'Zusammenfassung', excerpt: 'Suchauszug', sources: 'Quellen', links: 'Verknüpfte Einträge',
+        fields: { review: 'Prüfstatus', measurement: 'Messung', coverage: 'Geltungsbereich', summary: 'Zusammenfassung', excerpt: 'Suchauszug', sources: 'Quellen', links: 'Verknüpfte Einträge',
           recordId: 'Eintrags-ID', lab: 'Labor', snapshot: 'Such-Snapshot', location: 'Fundstelle',
           capturedAt: 'Erfasst' },
-        categories: { question: 'Frage', hypothesis: 'Hypothese', method: 'Methode',
+        categories: { measurement: 'Messung', notice: 'Korrekturhinweis', question: 'Frage', hypothesis: 'Hypothese', method: 'Methode',
           observation: 'Beobachtung', result: 'Ergebnis', limitation: 'Einschränkung', correction: 'Korrektur',
           claim: 'Behauptung', plan: 'Plan', occurrence: 'Ereignis', derivation: 'Ableitung' }
       }
@@ -96,6 +96,21 @@
     const isTextList = (values) => Array.isArray(values) && values.every(value => typeof value === 'string');
     const excerptPreview = (value) => value.length <= 160 ? value : value.slice(0, 159).trimEnd() + '…';
 
+    function linkLabels(edges, fallback) {
+      if (!Array.isArray(edges)) return fallback;
+      return edges.filter(edge => isId(edge?.target)).map(edge =>
+        edge.role === 'references' ? edge.target : [edge.role, edge.target, edge.qualifier].filter(Boolean).join(' · '));
+    }
+
+    function evidenceFields(detail) {
+      const measurement = detail?.measurement;
+      const reading = measurement && (Array.isArray(measurement.positions)
+        ? measurement.positions.join(' → ') + ' ' + measurement.unit + ' · ' + measurement.gauge
+        : measurement.quantity + ' · ' + measurement.value + ' ' + measurement.unit);
+      return { review: detail?.review?.state, sources: detail?.sources, links: linkLabels(detail?.inputs, detail?.linked_records),
+        measurement: reading, coverage: detail?.coverage && JSON.stringify(detail.coverage) };
+    }
+
     function recordEntries(result) {
       const data = result?.structuredContent;
       if (result?.isError || typeof data?.lab !== 'string') return [];
@@ -109,13 +124,13 @@
               project: data.project, lab: data.lab, capturedAt: record.captured_at,
               preview: typeof record.preview === 'string' ? record.preview : '',
               fields: { summary: detail?.summary ?? legacySummaries?.[record.record_id] ?? record.preview,
-                sources: detail?.sources, links: detail?.linked_records } };
+                ...evidenceFields(detail) } };
           });
       }
       if (isId(data.head) && Array.isArray(data.hits)) {
         return data.hits.filter(hit => isId(hit?.record_id)).map(hit => {
           const excerpt = typeof hit.snippet === 'string' ? hit.snippet : '';
-          const links = Array.isArray(hit.links) ? hit.links.map(link => link?.target).filter(isId) : [];
+          const links = linkLabels(hit.links, []);
           return { recordId: hit.record_id, title: hit.subject, category: hit.kind, project: data.project, lab: data.lab,
             preview: excerptPreview(excerpt), fields: { excerpt, links, snapshot: data.head,
               location: hit.location?.pointer } };
@@ -126,7 +141,7 @@
           ![data.title, data.category, data.summary, full.summary].every(value => typeof value === 'string') ||
           !isTextList(full.sources) || !isTextList(full.linked_records)) return [];
       return [{ recordId: data.record_id, title: data.title, category: data.category, project: data.project, lab: data.lab,
-        preview: data.summary, fields: { summary: full.summary, sources: full.sources, links: full.linked_records } }];
+        preview: data.summary, fields: { summary: full.summary, ...evidenceFields(full) } }];
     }
 
     function field(name, value) {

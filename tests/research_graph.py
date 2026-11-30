@@ -1,0 +1,145 @@
+"""Record and inspect an evolving study through hooks, MCP and the released evaluator."""
+
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+
+from integration import NAO, call, cli, initialize, invoke, prompt, value
+
+
+def link(role, target, **kwargs):
+    return {"role": role, "target": target, **kwargs}
+
+
+def span(start, end):
+    return {"profile": "instrument-time", "selector": {
+        "start": start, "end": end, "time_basis": "sample-clock", "mode": "axial",
+    }}
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        lab, workspace, other = root / "lab", root / "work", root / "other"
+        initialize(lab)
+        workspace.mkdir()
+        other.mkdir()
+        config = root / "config.json"
+        study = {"workspace": str(workspace), "lab": str(lab)}
+        settings = {"nao": str(NAO), "projects": {"study": study, "foreign": {"workspace": str(other), "lab": str(lab)}}}
+
+        def configure():
+            config.write_text(json.dumps(settings))
+
+        configure()
+        env = {**os.environ, "NAOME_CODEX_CONFIG": str(config), "NAOME_CODEX_STATE": str(root / "journal.sqlite")}
+        token, _ = prompt(env, workspace, "graph", "one")
+
+        def record(category, title, **extra):
+            receipt = value(env, "capture_research", binding_token=token, category=category, title=title,
+                            summary=title, sources=extra.pop("sources", []), **extra)
+            assert receipt["local_record"] and receipt["pending_local"] == 0, receipt
+            return receipt["local_record"]
+
+        def inspect(identifier, view="record"):
+            return value(env, "inspect_research", binding_token=token, view=view, record_id=identifier)
+
+        q = record("question", "Does the detector drift?")
+        plan = record("method", "Compare two positions")
+        hook = {"hook_event_name": "PostToolUse", "cwd": str(workspace), "session_id": "graph", "turn_id": "one",
+                "tool_name": "instrument", "tool_use_id": "readout", "tool_input": {},
+                "tool_response": {"exit_code": 0, "reading": "sensitive raw trace"}}
+        message = invoke(env, "hook", hook)["hookSpecificOutput"]["additionalContext"]
+        event = re.search(r"NAOME observation (1:\d:[a-f0-9]{64})", message)[1]
+        assert "sensitive raw trace" not in json.dumps(inspect(event))
+        assert {e["role"]: e["target"] for e in inspect(event)["inputs"]} == {"question": q, "plan": plan}
+
+        source = record("observation", "Original detector log", inputs=[link("evidence", event)])
+        reading = {"gauge": "A", "positions": [-1, 12], "mode": "axial", "event": 12, "unit": "um", "source": "log"}
+        def measure(title, extent, data):
+            return record("measurement", title, measurement=data, inputs=[link("source-input", source, coverage=extent)])
+
+        measured = measure("Axial displacement", span(10, 15), reading)
+        outside = measure("Later temperature", span(20, 30), {"quantity": "temperature", "value": 21.5, "unit": "degC"})
+        def displacement():
+            return value(env, "capture_research", binding_token=token, category="claim", sources=[],
+                         assertion={"difference_above": 12, "unit": "um"}, inputs=[link("reading", measured)])
+        initial = displacement()
+        assert initial["review"]["assessment"]["standing"] == "supported", initial
+        claim = initial["local_record"]
+        verification = record("observation", "Checked the transcription", sources=["Instrument readback"])
+        old_head = cli(lab, "snapshot", "Before correction")
+        notice = record("correction", "Samples in the first interval were transcribed incorrectly",
+                        inputs=[link("source-version", source), link("evidence", verification)], coverage=span(11, 13))
+        generic = record("correction", "Clarify the earlier wording", linked_records=[claim], sources=["Review note"])
+        live = inspect(measured)
+        assert live["measurement"] == reading and live["dependents"][0]["record_id"] == claim
+        assert inspect(claim)["review"]["state"] == "needs_review"
+        assert notice in inspect(claim)["review"]["notices"]
+        assert inspect(notice)["coverage"] == span(11, 13)
+        assert inspect(generic)["inputs"] == [link("target", claim)]
+        recent = call(env, "list_recent_research", binding_token=token, limit=10)
+        assert recent["_meta"]["naome/research-details"][measured]["measurement"] == reading
+
+        foreign_token, _ = prompt(env, other, "foreign-chat", "one")
+        foreign = value(env, "capture_research", binding_token=foreign_token, category="question",
+                        title="Foreign question", summary="Private study", sources=[])["local_record"]
+        for invalid in [
+            {"category": "claim", "inputs": [link("question", q)]},
+            {"category": "claim", "inputs": [link("source-input", q)]},
+            {"category": "claim", "inputs": [link("reading", q)]},
+            {"category": "claim", "inputs": [link("evidence", foreign)]},
+            {"category": "correction", "inputs": [link("source-version", source)]},
+            {"category": "measurement", "measurement": {"value": True, "unit": "s", "quantity": "duration"}},
+            {"category": "observation", "inputs": [link("source-input", source, coverage=span(15, 10))]},
+        ]:
+            assert value(env, "capture_research", error=True, binding_token=token, title="Invalid",
+                         summary="Rejected", sources=["Fixture"], **invalid)
+
+        # A foreign record can point at a publicized ID in the same physical archive.
+        document = root / "foreign.json"
+        document.write_text(json.dumps({"kind": "claim", "subject": "Secret claim", "scope": "foreign",
+                                        "fields": {}, "inputs": [link("question", q), link("reading", measured)]}))
+        foreign_claim = cli(lab, "put", document)
+        head = cli(lab, "snapshot", "With correction", "--parent", old_head)
+        study["search_head"] = head
+        configure()
+        graph = inspect(q, "question")
+        ids = {item["record_id"] for item in graph["records"]}
+        assert {q, plan, event, source, measured, outside, claim, notice} <= ids, graph
+        assert graph["limited_coverage"] and foreign_claim not in json.dumps(graph)
+        impact = inspect(notice, "impact")
+        assert impact["advisory"] and measured in impact["by_kind"]["occurrence"] and claim in impact["by_kind"]["claim"]
+        assert outside in impact["outside_scope"]["occurrence"] and foreign_claim not in json.dumps(impact)
+        assert impact["limited_coverage"] and impact["head"] == head
+        assert value(env, "inspect_research", error=True, binding_token=token, view="question", record_id=foreign)
+        assert cli(lab, "show", head, measured)["fields"]["positions"] == [-1, 12]
+        assert cli(lab, "show", head, notice)["kind"] == "notice"
+        study["search_head"] = old_head
+        configure()
+        assert notice not in json.dumps(inspect(q, "question"))
+        assert value(env, "inspect_research", error=True, binding_token=token, view="impact", record_id=notice)
+
+        # A later question, a repeated callback and an offline retry keep their original context.
+        other_q = record("question", "Second question")
+        assert invoke(env, "hook", hook)["hookSpecificOutput"]["additionalContext"] == message
+        assert displacement()["local_record"] == claim
+        settings["nao"] = str(root / "absent")
+        configure()
+        deferred = value(env, "capture_research", binding_token=token, category="claim", title="Queued claim",
+                         summary="One supporting observation.", inputs=[link("occurrence", source)], sources=[])
+        assert not deferred["local_record"] and deferred["pending_local"] == 1
+        settings["nao"] = str(NAO)
+        configure()
+        token, _ = prompt(env, workspace, "graph", "two")
+        last = value(env, "lookup_research", binding_token=token)["records"][0]
+        assert last["title"] == "Queued claim" and link("question", other_q) in last["inputs"]
+        method = record("method", "New turn without an active question")
+        assert not inspect(method)["linked_records"]
+        print("PASS: typed research, background hook context, measurements, claims, correction impact, scope and replay.")
+
+
+if __name__ == "__main__":
+    main()

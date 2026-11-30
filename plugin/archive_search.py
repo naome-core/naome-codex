@@ -8,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from bridge import Bridge, DeliveryError, ID, archive_command, encode, wrong_cli
+from bridge import Bridge, DeliveryError, ID, UnsupportedArchiveLayout, archive_command, encode, wrong_cli
 
 MODES = ("auto", "lexical", "semantic", "hybrid")
 QUERY_LIMIT = 1200
@@ -66,8 +66,8 @@ class SearchSession:
         finally:
             process.stdout.close()
 
-    def connect(self, executable, binding, head, model, python):
-        destination = (executable, binding["project"], binding["lab"], head, model, python)
+    def connect(self, executable, binding, model, python):
+        destination = (executable, binding["project"], binding["lab"], model, python)
         if self.process is not None and self.destination == destination and self.process.poll() is None:
             return
         self.close()
@@ -109,6 +109,8 @@ class SearchSession:
             response = json.loads(raw)
             if not isinstance(response, dict):
                 raise ValueError("Invalid native search response.")
+            if response.get("error") == "unsupported archive layout":
+                raise UnsupportedArchiveLayout()
             if isinstance(response.get("error"), str):
                 raise DeliveryError("NAOME could not search the approved snapshot with the selected local runtime.")
             report = response["ok"]
@@ -138,7 +140,18 @@ def approved_snapshot(bridge, binding):
         scope = binding["project"]
     elif not isinstance(scope, str) or not scope.strip() or "\0" in scope:
         raise ValueError("The selected lab's search_scope must be a nonempty Protocol scope string.")
-    return head, scope
+    return head, scope, lab["nao"] or bridge.nao
+
+
+def search_runtime(bridge):
+    runtime = bridge.config.get("search", {})
+    if not isinstance(runtime, dict):
+        raise ValueError("Configure the local search runtime as an object.")
+    model, python = runtime.get("model"), runtime.get("python")
+    if any(value is not None and (not isinstance(value, str) or not Path(value).is_absolute())
+           for value in (model, python)):
+        raise ValueError("Search model and Python paths must be absolute.")
+    return model, python
 
 
 def matches_scope(hit, scope):
@@ -152,15 +165,9 @@ def search_research(bridge, binding, arguments, session):
             and isinstance(query, str) and 0 < len(query.strip()) <= QUERY_LIMIT and "\0" not in query
             and mode in MODES and type(limit) is int and 1 <= limit <= MAX_HITS):
         raise ValueError("Invalid research search arguments.")
-    head, scope = approved_snapshot(bridge, binding)
+    head, scope, executable = approved_snapshot(bridge, binding)
     bridge.require_lab(binding["lab"])
-    runtime = bridge.config.get("search", {})
-    if not isinstance(runtime, dict):
-        raise ValueError("Configure the local search runtime as an object.")
-    model, python = runtime.get("model"), runtime.get("python")
-    if any(value is not None and (not isinstance(value, str) or not Path(value).is_absolute())
-           for value in (model, python)):
-        raise ValueError("Search model and Python paths must be absolute.")
+    model, python = search_runtime(bridge)
     query = query.strip()
     exact = ID.fullmatch(query) is not None
     if exact:
@@ -170,11 +177,11 @@ def search_research(bridge, binding, arguments, session):
     if mode != "lexical" and not model:
         raise DeliveryError("Configure a local search.model to run semantic or hybrid search.")
     deadline = time.monotonic() + TIMEOUT
-    session.connect(bridge.nao, binding, head, model, python)
+    session.connect(executable, binding, model, python)
     report = session.find(head, scope, query, mode, limit, deadline, prepare=mode != "lexical")
 
     candidates = [hit for hit in report["hits"] if matches_scope(hit, scope)]
-    verified = {}
+    verified = {hit["id"]: True for hit in candidates}
     hits = []
     for hit in candidates:
         links = []
@@ -198,22 +205,7 @@ def search_research(bridge, binding, arguments, session):
                                       "lexical_rank", "semantic_rank", "semantic_similarity") if key in hit
         }})
 
-    current = Bridge()
-    authorized = current.authorized(arguments["binding_token"])
-    try:
-        selected = current.read_destination(authorized, arguments) if authorized else None
-    except ValueError:
-        selected = None
-    if not selected or (selected["project"], selected["lab"]) != (binding["project"], binding["lab"]):
-        session.close()
-        raise DeliveryError("Research search authorization changed while the query was running.")
-    try:
-        current_snapshot = approved_snapshot(current, selected)
-    except (DeliveryError, ValueError):
-        current_snapshot = None
-    if current_snapshot != (head, scope):
-        session.close()
-        raise DeliveryError("The approved search snapshot or scope changed while the query was running.")
+    selected = recheck_read(binding, arguments, session, (head, scope, executable))
     coverage = "complete"
     if not exact and (report["index_complete"] is False
                       or (mode != "lexical" and report["semantic_index_complete"] is False)):
@@ -223,3 +215,37 @@ def search_research(bridge, binding, arguments, session):
     return {"project": selected["project_name"], "lab": selected["lab_name"], "head": head, "scope": scope,
             "mode": mode, "hits": hits, "coverage": coverage,
             **{key: report[key] for key in COVERAGE}}
+
+
+JOURNAL_ONLY = object()
+
+
+def recheck_review(bridge, binding, arguments, session):
+    key = (binding["project"], binding["lab"])
+    if key not in bridge.review_snapshots:
+        return recheck_read(binding, arguments, session)
+    pinned = bridge.review_snapshots[key]
+    expected = (pinned.head, pinned.scope, pinned.executable) if pinned else JOURNAL_ONLY
+    return recheck_read(binding, arguments, session, expected)
+
+
+def recheck_read(binding, arguments, session, snapshot=None):
+    current = Bridge()
+    authorized = current.authorized(arguments["binding_token"])
+    try:
+        selected = current.read_destination(authorized, arguments) if authorized else None
+    except ValueError:
+        selected = None
+    if not selected or (selected["project"], selected["lab"]) != (binding["project"], binding["lab"]):
+        session.close()
+        raise DeliveryError("Research search authorization changed while the query was running.")
+    if snapshot is None or (snapshot is JOURNAL_ONLY and current.configured_lab(selected)["search_head"] is None):
+        return selected
+    try:
+        current_snapshot = approved_snapshot(current, selected)
+    except (DeliveryError, ValueError):
+        current_snapshot = None
+    if current_snapshot != snapshot:
+        session.close()
+        raise DeliveryError("The approved search snapshot, scope or executable changed while the query was running.")
+    return selected

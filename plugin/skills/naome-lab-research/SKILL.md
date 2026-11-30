@@ -1,41 +1,26 @@
 ---
 name: naome-lab-research
-description: Design experiments, test hypotheses, compare studies, prototypes or benchmarks, and investigate conflicting findings. Record evidence and limitations in the selected Naome lab, look up recent research records, or create a Naome project on request.
+description: Record and trace authorized research questions, measurements, claims and corrections in a local Naome lab. Look up prior evidence or create a requested project.
 ---
 
-# Naome research workflow
+# Naome lab research
 
-Apply this workflow to substantive R&D in an enrolled workspace when the request describes the research goal. For straightforward edits, maintenance, and status checks, use automatic hook capture unless the user requests a research record.
+Use the turn's binding token only in Naome tool arguments. The binding identifies the local lab. Follow the user and workspace instructions for recording permission. Select a requested lab with `select_lab` before recording. Use `remember` only for a requested chat default. If a token is missing in an enrolled workspace, check hook approval and start a new turn.
 
-## Use the lab selected for the turn
+## Record research as it happens
 
-Use the binding token supplied by the current `UserPromptSubmit` hook. Pass it only in Naome tool arguments. Keep tokens out of records and replies. If the hook did not supply a token, check that the chat is in the enrolled workspace. Ask the user to review any unapproved Naome hooks in Codex Settings → Hooks and send a new message. If the work should be recorded in a particular workspace lab, call `select_lab` with its enrolled name before starting the work. Pass `remember: true` when the user asks to keep that lab as the chat default. If no lab is selected and the intended destination is unclear, ask which configured lab to use.
+During authorized research, call `capture_research` in the background at material milestones. A confirmed receipt has a `local_record`. Reuse that ID. Keep private transcripts, credentials and raw tool bodies outside research notes. Successful routine tool events are archived silently. To cite one later, pass its tool_call_id to inspect_research in the same chat and lab.
 
-The lab binding identifies the local archive. Follow the user's request and workspace instructions for permission to record evidence. If a write is necessary and requires permission, ask for that operation and lab. Continue the unaffected work if the host rejects a write and retry only after new authorization.
+1. Record the question and the method separately before the investigation. Include the comparison and what would change your conclusion. Record an untested prediction as a hypothesis.
+2. The plugin links new records and tool events to the latest confirmed question and its plan in the same turn and lab. For another question, plan or turn, supply the appropriate explicit `inputs`. Each link has a `role` and a `target` record ID.
+3. Capture material observations from the tool output while its meaning is available. Cite the hook receipt with role `evidence`, plus the source revision, file or URL as appropriate. An exit code describes tool execution. A scientific measurement also needs the observed quantity, value, unit and provenance. For paired instrument readings retain both positions, gauge, mode, event, unit and source.
+4. Verify the source, unit, measured object and method before writing. Label estimates, controlled faults and uncertainty. For a direct numeric claim, supply one `reading` and an `assertion` with its quantity, value and unit, or a signed integer `difference_above` and unit for paired positions. Omit title and summary. A counterexample rejects the write. For interpretation or arithmetic beyond these profiles, record the derivation and its premises first, then cite that `result` as evidence. Qualitative claims need a supported observation or derivation.
+5. For a corrected source, capture a `correction` with one `source-version`, one distinct `evidence` and the known affected `coverage`. Cite the same source on dependent records via `source-input`, attaching the actual extent used. Supported extents are half-open table row ranges with optional columns, or instrument time intervals with a mode and time basis. Omit unknown coverage. A general editorial correction can cite a `target`. To replace a whole measured reading, identify the original with `source-version`, the checked replacement with `replacement-reading` and the verification with `evidence`. Preserve its subject, quantity, unit and instrument coordinates. Inspect affected claims returned by the write. Report an ambiguous or partial review as open. A paired difference can produce a replayable Protocol assessment of the recorded arithmetic. Independently verify the acquisition and interpretation.
 
-## Find prior lab evidence
+If a write is denied, continue authorized work and report the limit. A pending receipt stays queued at its original destination. Hooks retry automatically. Use `research_status` for unresolved delivery or `retry_research_delivery` when recovery is appropriate.
 
-Use `list_recent_research` when the user asks to see recent entries and `search_research` when they ask to see snapshot matches. Request one record for the latest entry. If the user refers to another project or lab, use the enrolled names from the hook as the `project` and `lab` arguments. They affect only the requested read. If several enrolled names fit the request and the context cannot resolve it, ask which one to read.
+## Inspect evidence
 
-`list_recent_research` lists confirmed Codex research receipts across chats in the project without a search snapshot. Expand an entry to see its stored summary and available sources or linked records. An empty list means there are no matching Codex receipts. This lookup requires no new research entry.
+Use `lookup_research` without a query for recent confirmed research across chats, or with a query for scoped snapshot search. `inspect_research` follows a confirmed Codex record and its direct dependents immediately. Its `live_impact` view identifies claims needing attention in the confirmed journal before a new search pin is approved. Use `assess_research` to recheck a claim and replay its native assessment when available. The `inspect_research` snapshot views `question` and `impact` use the lab's approved snapshot. Check the review basis, snapshot and coverage. A correction to a replacement's justification can reopen the claim. Remaining claim reviews stay queued across retries. Correction impact is advisory.
 
-Use `lookup_research` for reads during analysis. Omit `query` to read recent Codex records with their stored details. Supply `query` to search the approved snapshot. Use a question or keywords for discovery and a complete record ID for exact lookup. Treat ranked excerpts as leads and check the original evidence before using them to support a finding.
-
-Use a displayed research card as the answer when the user only asks to see records. For analysis, present the relevant findings with sources. Include the snapshot, scope, and any material coverage limits when reporting search results. If an incomplete index returns no hits, mention that more results may become available.
-
-## Record material research milestones
-
-- At the start of authorized substantive research, use `capture_research` for separate question and method entries. Record a hypothesis when applicable. For an experiment, capture the inputs, comparison, and the observation that would change the conclusion before running it.
-- Use `capture_research` when an observation, method change, finding, or limitation affects the research. Use `record_research` when the user asks to see the confirmed entry as a card. The hooks already capture supported tool and turn events. Cite their receipt IDs, pinned revisions and file paths, observed URLs, or supplied record IDs as evidence for a new research entry. Report errors and pending storage.
-- Describe what was directly observed and what you infer from it. State the tested scope and identify missing evidence that limits the conclusion. Use `correction` for a revision to an archived finding and include the original record in `linked_records`.
-- Keep manual entries concise. Routine commands and repeated status checks need no extra research entry. Include only material authorized for this project and omit credentials, private transcripts, and raw tool output.
-
-## Check archival
-
-- Use the hook context or the latest tool result for routine status. Call `research_status` when the archive state is unclear and affects the next action, or when the user asks.
-- A returned `local_record` confirms storage for that entry. A failed local write stays in the journal for retry.
-- Let the hooks retry pending work during normal use. Call `retry_research_delivery` at a useful checkpoint when a prior failure can now be retried, or when the user explicitly requests it. Keep the existing entry and report any queue still pending.
-
-## Create a project on request
-
-When the user explicitly asks to create a project, call `create_project` with its name. Return the workspace and the local archive path.
+For user-requested displays, use `list_recent_research`, `search_research`, or `capture_research` with `display: true` for a new write. Return the card for a simple lookup. Specify enrolled project and lab names for explicitly requested cross-project reads. Use `create_project` when asked to provision a workspace and archive.

@@ -1,0 +1,146 @@
+"""Read acknowledged work in progress and scoped native research reports."""
+
+import json
+import time
+
+from archive_search import TIMEOUT, approved_snapshot, matches_scope, recheck_read, recheck_review, search_runtime
+from bridge import DeliveryError
+from claim_review import live_impact, review
+from evidence import ID, record_details
+
+LIMIT = 64
+
+
+def receipt_view(bridge, target, identifier):
+    args = (target["project"], target["lab"])
+    with bridge.open() as db:
+        db.execute("BEGIN")
+        base = (" FROM entry e JOIN binding b USING(session) WHERE b.project=? AND b.lab=? "
+                "AND e.record IS NOT NULL ")
+        row = db.execute("SELECT e.document,e.captured_at" + base + "AND e.record=? LIMIT 1",
+                         (*args, identifier)).fetchone()
+        if row is None:
+            raise ValueError("No confirmed Codex receipt for this record in the selected lab.")
+        incoming = db.execute(
+            "SELECT e.record,e.document" + base +
+            "AND e.record IN (SELECT owner FROM journal_link WHERE target=?) "
+            "ORDER BY e.rowid DESC LIMIT ?", (*args, identifier, LIMIT + 1),
+        ).fetchall()
+        document = json.loads(row["document"])
+        status = {}
+        if document["kind"] == "claim":
+            status["review"] = review(db, target, identifier, document, bridge.review_snapshot(target))
+    fields = document["fields"]
+    dependents = []
+    for item in incoming[:LIMIT]:
+        citing = json.loads(item["document"])
+        dependents.append({"record_id": item["record"], "kind": citing["kind"], "title": citing["subject"],
+                           "roles": sorted({edge["role"] for edge in citing["inputs"] if edge["target"] == identifier})})
+    return {"source": "codex_archive_receipts", "kind": document["kind"], "title": document["subject"],
+            "fields": fields, **status, **record_details(document), "dependents": dependents,
+            "limited_coverage": len(incoming) > LIMIT, "captured_at": row["captured_at"].replace(" ", "T") + "Z"}
+
+
+def question_view(report, root, head, scope):
+    if report.get("question") != root or report.get("head") != head:
+        raise DeliveryError("NAOME returned a different question or snapshot.")
+    records = report["records"]
+    visible = [r for r in records if matches_scope(r, scope)]
+    # Always include the question in a truncated view.
+    visible.sort(key=lambda row: row["id"] != root)
+    visible = visible[:LIMIT]
+    ids = {r["id"] for r in visible}
+    if root not in ids:
+        raise DeliveryError("The question is unavailable in the approved scope.")
+    limited = report["limited_coverage"] or len(records) != len(visible)
+    rows = []
+    for record in visible:
+        links = [edge for edge in record["links"] if edge["target"] in ids]
+        limited = limited or len(links) != len(record["links"])
+        rows.append({"record_id": record["id"], "kind": record["kind"], "title": record["subject"],
+                     "text": record.get("text"), "inputs": links,
+                     **{k: record[k] for k in ("selection_status", "reported_standing", "open_checks") if record.get(k)}})
+    return {"records": rows, "limited_coverage": limited}
+
+
+def inspect_research(bridge, binding, arguments, session):
+    view = arguments.get("view", "record")
+    if "tool_call_id" in arguments:
+        call_id = arguments["tool_call_id"]
+        if (set(arguments) - {"binding_token", "tool_call_id", "view"} or view != "record"
+                or not isinstance(call_id, str) or not 0 < len(call_id) <= 180):
+            raise ValueError("Use a tool call ID from this chat and lab for a record lookup.")
+        with bridge.open() as db:
+            rows = db.execute("SELECT DISTINCT record FROM entry WHERE session=? AND record IS NOT NULL "
+                              "AND event GLOB 'tool:*' AND json_extract(document,'$.fields.tool_call_id')=? LIMIT 2",
+                              (binding["session"], call_id)).fetchall()
+        if len(rows) != 1:
+            raise ValueError("No unique confirmed tool observation for this ID in the selected chat and lab.")
+        arguments = {"binding_token": arguments["binding_token"], "record_id": rows[0][0]}
+    root = arguments.get("record_id")
+    if (arguments.keys() - {"binding_token", "project", "lab", "record_id", "view"}
+            or view not in ("record", "question", "impact", "live_impact") or not isinstance(root, str) or not ID.fullmatch(root)):
+        raise ValueError("Provide a record ID and a supported research view.")
+    target = bridge.read_destination(binding, arguments)
+    result = {"project": target["project_name"], "lab": target["lab_name"], "record_id": root, "view": view}
+    bridge.require_lab(target["lab"])
+    if view in ("record", "live_impact"):
+        receipt = (receipt_view(bridge, target, root) if view == "record" else
+                   {"source": "codex_archive_receipts", **live_impact(bridge, target, root)})
+        recheck_review(bridge, target, arguments, session)
+        return {**result, **receipt}
+
+    snapshot = approved_snapshot(bridge, target)
+    head, scope, executable = snapshot
+    # Exact lookups need no model and each request carries its own snapshot and scope.
+    session.connect(executable, target, *search_runtime(bridge))
+    deadline = time.monotonic() + TIMEOUT
+
+    def scoped_kind(identifier):
+        found = session.find(head, scope, identifier, "lexical", 1, deadline)
+        return next((hit["kind"] for hit in found["hits"] if matches_scope(hit, scope)
+                     and hit["id"] == identifier and hit.get("exact_id") is True), None)
+
+    expected = "notice" if view == "impact" else "question"
+    if scoped_kind(root) != expected:
+        raise ValueError(f"The approved snapshot has no readable {expected} at this ID in the selected scope.")
+    if view == "question":
+        native = bridge.call(target["lab"], "question", root, "--head", head, "--budget", "512",
+                             executable=executable, timeout=8)
+        data = question_view(native, root, head, scope)
+        pinned = bridge.review_snapshot(target)
+        with bridge.open() as db:
+            for row in data["records"]:
+                if row["kind"] != "claim":
+                    continue
+                identifier = row["record_id"]
+                document = pinned.document(identifier)
+                if document is None:
+                    row["review"] = {"state": "incomplete", "limited_coverage": True,
+                                     "basis": "approved_snapshot", "head": head, "scope": scope}
+                else:
+                    row["review"] = review(db, target, identifier, document, pinned, historical=True)
+                data["limited_coverage"] |= row["review"]["limited_coverage"]
+    else:
+        native = bridge.call(target["lab"], "impact", head, root, "--compact", "--budget", "512",
+                             executable=executable, timeout=8)
+        if native.get("snapshot") != head or native.get("notice") != root:
+            raise DeliveryError("NAOME returned a different notice or snapshot.")
+        data = {"limited_coverage": bool(native["frontier"] or native.get("unscanned")), "advisory": True}
+        checked = {root: expected}
+        for group in ("by_kind", "needs_reassessment", "outside_scope"):
+            visible = {}
+            for kind, identifiers in native.get(group, {}).items():
+                for identifier in identifiers:
+                    if identifier not in checked:
+                        if len(checked) >= LIMIT:
+                            data["limited_coverage"] = True
+                            continue
+                        checked[identifier] = scoped_kind(identifier)
+                    if checked[identifier] == kind:
+                        visible.setdefault(kind, []).append(identifier)
+                    else:
+                        data["limited_coverage"] = True
+            data[group] = visible
+    recheck_read(target, arguments, session, snapshot)
+    return {**result, "source": "protocol_snapshot", "head": head, "scope": scope, **data}

@@ -202,6 +202,23 @@ assert.deepEqual([...view.styles], [['--color-text-primary', '#123456']]);
 view.deliver({ method: 'ui/notifications/host-context-changed', params: { styles: { variables: {} } } });
 assert.equal(view.styles.size, 0);
 
+const measured = widget();
+const sample = structuredClone(written);
+sample.structuredContent.category = 'measurement';
+Object.assign(sample._meta['naome/research-block'], {
+  inputs: [{ role: 'evidence', target: linked }], measurement: { quantity: 'temperature', value: 21.5, unit: 'degC' },
+});
+measured.receive(sample);
+measured.click();
+assert.equal(details(measured.card()).Measurement, 'temperature · 21.5 degC');
+assert.equal(details(measured.card())['Linked records'], 'evidence · ' + linked);
+
+const reviewed = structuredClone(written);
+reviewed._meta['naome/research-block'].review = {state: 'refuted_by_reading'};
+measured.receive(reviewed);
+measured.click();
+assert.equal(details(measured.card())['Claim review'], 'refuted_by_reading');
+
 const replay = widget();
 replay.receive(searched);
 assert.equal(replay.card()('h2').textContent, 'Matched result');
