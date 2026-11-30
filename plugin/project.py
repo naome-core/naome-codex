@@ -9,11 +9,12 @@ import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 
-from bridge import SUPPORT, Bridge, DeliveryError, archive_file, git_common_dir
+from bridge import Bridge, DeliveryError, archive_file, git_common_dir
+from local_paths import DATA_DIR
 
 PROJECT = r"[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?"
 DEFAULT_WORKSPACE_ROOT = Path.home() / "Documents" / "NAOME Projects"
-DEFAULT_ARCHIVE_ROOT = SUPPORT / "Archives"
+DEFAULT_ARCHIVE_ROOT = DATA_DIR / "Archives"
 
 
 def create_project(bridge, arguments):

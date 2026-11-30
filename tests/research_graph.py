@@ -63,8 +63,8 @@ def main():
 
         measured = measure("Axial displacement", span(10, 15), reading)
         outside = measure("Later temperature", span(20, 30), {"quantity": "temperature", "value": 21.5, "unit": "degC"})
-        def displacement():
-            return value(env, "capture_research", binding_token=token, category="claim", sources=[],
+        def displacement(error=False):
+            return value(env, "capture_research", error=error, binding_token=token, category="claim", sources=[],
                          assertion={"difference_above": 12, "unit": "um"}, inputs=[link("reading", measured)])
         initial = displacement()
         assert initial["review"]["assessment"]["standing"] == "supported", initial
@@ -123,9 +123,10 @@ def main():
         assert value(env, "inspect_research", error=True, binding_token=token, view="impact", record_id=notice)
 
         # A later question, a repeated callback and an offline retry keep their original context.
+        assert displacement()["local_record"] == claim
         other_q = record("question", "Second question")
         assert invoke(env, "hook", hook)["hookSpecificOutput"]["additionalContext"] == message
-        assert displacement()["local_record"] == claim
+        assert "correction" in displacement(error=True)
         settings["nao"] = str(root / "absent")
         configure()
         deferred = value(env, "capture_research", binding_token=token, category="claim", title="Queued claim",

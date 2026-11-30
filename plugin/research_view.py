@@ -20,7 +20,7 @@ def receipt_view(bridge, target, identifier):
         row = db.execute("SELECT e.document,e.captured_at" + base + "AND e.record=? LIMIT 1",
                          (*args, identifier)).fetchone()
         if row is None:
-            raise ValueError("No confirmed Codex receipt for this record in the selected lab.")
+            return None
         incoming = db.execute(
             "SELECT e.record,e.document" + base +
             "AND e.record IN (SELECT owner FROM journal_link WHERE target=?) "
@@ -87,6 +87,17 @@ def inspect_research(bridge, binding, arguments, session):
     if view in ("record", "live_impact"):
         receipt = (receipt_view(bridge, target, root) if view == "record" else
                    {"source": "codex_archive_receipts", **live_impact(bridge, target, root)})
+        if receipt is None:
+            pinned = bridge.review_snapshot(target)
+            document = pinned.document(root) if pinned else None
+            if not document:
+                raise ValueError("No confirmed receipt or readable record in the approved snapshot and scope.")
+            links = document["inputs"]
+            visible = [edge for edge in links[:LIMIT] if pinned.document(edge["target"])]
+            receipt = {"source": "protocol_snapshot", "head": pinned.head, "scope": pinned.scope,
+                       "kind": document["kind"], "title": document["subject"], "fields": document["fields"],
+                       "inputs": visible, "linked_records": list(dict.fromkeys(e["target"] for e in visible)),
+                       "limited_coverage": len(visible) != len(links)}
         recheck_review(bridge, target, arguments, session)
         return {**result, **receipt}
 

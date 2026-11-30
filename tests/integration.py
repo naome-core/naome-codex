@@ -146,17 +146,15 @@ def main():
         assert responses[0]["result"]["serverInfo"]["version"] == manifest["version"]
         descriptors = {item["name"]: item for item in responses[1]["result"]["tools"]}
         assert descriptors.keys() == {
-            "create_project", "research_status", "select_lab", "list_recent_research", "search_research",
+            "create_project", "research_status", "select_lab",
             "lookup_research", "inspect_research", "assess_research", "capture_research", "retry_research_delivery",
         }
-        assert descriptors["search_research"]["annotations"]["readOnlyHint"] is True
-        assert descriptors["list_recent_research"]["annotations"]["readOnlyHint"] is True
+        assert descriptors["lookup_research"]["annotations"]["readOnlyHint"] is True
         assert descriptors["capture_research"]["annotations"]["readOnlyHint"] is False
         assert "record_research" not in descriptors
-        assert descriptors["lookup_research"]["annotations"] == descriptors["search_research"]["annotations"]
         assert descriptors["capture_research"]["inputSchema"]["properties"]["delivery"]["enum"] == ["local"]
         card_tools = {name: item["_meta"] for name, item in descriptors.items() if "_meta" in item}
-        assert card_tools.keys() == {"capture_research", "list_recent_research", "search_research"}
+        assert card_tools.keys() == {"capture_research", "lookup_research"}
         assert all(meta == {"ui": {"resourceUri": uri}, "openai/ui": {"preferredModelDisplayMode": "inline"}}
                    for meta in card_tools.values())
         mime = "text/html;profile=mcp-app"
@@ -248,6 +246,7 @@ def main():
         recent_result = call_tool("list_recent_research", reader, limit=10)
         assert not recent_result["isError"], recent_result
         recent = json.loads(recent_result["content"][0]["text"])
+        assert recent_result == call_tool("lookup_research", reader, limit=10, display=True)
         assert recent_result["structuredContent"] == recent
         assert recent_result["_meta"] == {"naome/research-details": {
             record: {"summary": summary.strip(), "sources": sources, "linked_records": [origin]},
@@ -315,6 +314,7 @@ def main():
         assert (selected["project"], selected["lab"]) == ("other-research", "default")
         assert [item["record_id"] for item in selected["records"]] == [other_record]
         search = call_tool("search_research", reader, query=other_record, **other_target)["structuredContent"]
+        assert search == call_tool("lookup_research", reader, query=other_record, display=True, **other_target)["structuredContent"]
         assert search["project"] == "other-research" and search["hits"][0]["record_id"] == other_record
         background = call_tool("lookup_research", reader, query=other_record, **other_target)
         assert set(background) == {"isError", "content"} and not background["isError"]

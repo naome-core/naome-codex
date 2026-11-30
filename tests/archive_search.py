@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from integration import ENTRY, NAO, RELEASE, cli, initialize, instrument_cli
+from integration import ENTRY, NAO, RELEASE, cli, initialize, instrument_cli, value
 
 
 def main():
@@ -145,6 +145,12 @@ def main():
                 assert "search_scope" in call(token, approved)["content"][0]["text"]
                 del lab_a_settings["search_scope"]
                 configure()
+                peer = value(env, "inspect_research", binding_token=token, record_id=approved)
+                assert peer["source"] == "protocol_snapshot" and (peer["scope"], peer["head"]) == ("calibration", head_a)
+                assert peer["fields"]["summary"].startswith("Detector readings") and peer["linked_records"] == [control]
+                assert peer["limited_coverage"] and foreign not in json.dumps(peer)
+                for invisible in (foreign, newer):
+                    assert value(env, "inspect_research", binding_token=token, record_id=invisible, error=True)
                 lexical = result(token, "detector")
                 assert lexical["head"] == head_a and lexical["mode"] == "lexical" and lexical["index_complete"]
                 assert lexical["hits"][0]["record_id"] == approved

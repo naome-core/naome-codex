@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 """Codex hook handler and local stdio MCP tools for the NAOME research lab."""
 
 import json
@@ -33,7 +33,6 @@ READ_TARGET = {
 }
 SEARCH_QUERY = {"type": "string", "maxLength": QUERY_LIMIT,
                 "description": "A question, keywords, or a complete record ID."}
-SEARCH_MODE = {"type": "string", "enum": list(MODES), "default": "auto"}
 RECORD_FIELDS = {
     **TOKENS, **RESEARCH_FIELDS, "display": {"type": "boolean", "default": False},
     "category": {"type": "string", "enum": list(KINDS)},
@@ -74,27 +73,13 @@ TOOLS = [
          "Set remember only when the user wants it as this chat's default lab.",
          {**TOKENS, "lab": LAB, "remember": {"type": "boolean", "default": False}},
          ["binding_token", "lab"], annotations={"readOnlyHint": False, "openWorldHint": False}),
-    tool("list_recent_research", "Display confirmed research receipts across chats, newest first. Works without a snapshot.",
-         {
-             **TOKENS,
-             **READ_TARGET,
-             "limit": {"type": "integer", "minimum": 1, "maximum": MAX_RECENT_RECORDS, "default": 1,
-                       "description": "Number of recent records."},
-         }, ["binding_token"], _meta=TOOL_META, annotations=READ_ONLY),
-    tool("search_research", "Display matches and coverage in an approved snapshot and scope. Exact IDs need no model.",
-         {
-             **TOKENS,
-             **READ_TARGET,
-             "query": SEARCH_QUERY,
-             "limit": {"type": "integer", "minimum": 1, "maximum": MAX_HITS, "default": 5},
-             "mode": SEARCH_MODE,
-         }, ["binding_token", "query"], _meta=TOOL_META, annotations=READ_ONLY),
-    tool("lookup_research", "Read recent receipts or query the approved snapshot during analysis.",
+    tool("lookup_research", "Read recent receipts or search an approved snapshot. Set display for a card. Exact IDs need no model.",
          {
              **TOKENS, **READ_TARGET, "query": SEARCH_QUERY, "mode": {"type": "string", "enum": list(MODES)},
+             "display": {"type": "boolean", "default": False},
              "limit": {"type": "integer", "minimum": 1, "maximum": MAX_HITS,
                        "description": "Maximum results. Defaults to one for recent records or five for snapshot search."},
-         }, ["binding_token"], annotations=READ_ONLY),
+         }, ["binding_token"], _meta=TOOL_META, annotations=READ_ONLY),
     tool("inspect_research", "Inspect live records or live_impact. Question and impact views use the approved snapshot.",
          {**TOKENS, **READ_TARGET, "record_id": {"type": "string"},
           "tool_call_id": {"type": "string", "description": "Tool event in this chat and lab."},
@@ -129,8 +114,12 @@ def do_tool(name, arguments, search):
             "UserPromptSubmit hook. If it was missing, review the Naome hooks in Codex Settings → Hooks "
             "and send a new message from the enrolled workspace."
         )
-    background = name in {"lookup_research", "capture_research"}
+    display = name != "capture_research"
     if name == "lookup_research":
+        arguments = dict(arguments)
+        display = arguments.pop("display", False)
+        if type(display) is not bool:
+            raise ValueError("display must be a boolean.")
         name = "search_research" if "query" in arguments else "list_recent_research"
     elif name == "capture_research":
         name = "record_research"
@@ -161,7 +150,7 @@ def do_tool(name, arguments, search):
         receipt = {"project": target["project_name"], "lab": target["lab_name"],
                    "source": "codex_archive_receipts", "records": bridge.recent_research(target, limit)}
         recheck_review(bridge, target, arguments, search)
-        if background:
+        if not display:
             return tool_result(receipt)
         records, details = recent_card_data(receipt["records"])
         reply = tool_result({**receipt, "records": records}, card=bool(records))
@@ -170,7 +159,7 @@ def do_tool(name, arguments, search):
         return reply
     if name == "search_research":
         result = search_research(bridge, bridge.read_destination(binding, arguments), arguments, search)
-        return tool_result(result, card=not background and (bool(result["hits"]) or result["coverage"] != "complete"))
+        return tool_result(result, card=display and (bool(result["hits"]) or result["coverage"] != "complete"))
     if name == "inspect_research":
         return tool_result(inspect_research(bridge, binding, arguments, search))
     if name == "retry_research_delivery":
@@ -182,7 +171,7 @@ def do_tool(name, arguments, search):
     if not binding["lab"]:
         raise ValueError("Use select_lab before recording in this workspace.")
     category = arguments["category"]
-    display = arguments.get("display", not background)
+    display = arguments.get("display", display)
     if type(display) is not bool:
         raise ValueError("display must be a boolean.")
     title, summary = arguments.get("title"), arguments.get("summary")
@@ -237,13 +226,8 @@ def do_tool(name, arguments, search):
         identity.extend([inputs, scientific])
     event = "research:" + digest(identity)
     cites_measurement = any(doc["fields"].get("category") == "measurement" for doc in documents.values())
-    if category == "claim" and (readings or cites_measurement) and assertion is None:
-        # Preserve idempotent delivery for claims accepted by earlier plugin versions.
-        with bridge.open() as db:
-            previous = db.execute("SELECT 1 FROM entry WHERE session=? AND event=?", (binding["session"], event)).fetchone()
-        if not previous:
-            raise ValueError("A direct measurement claim needs an assertion. Use evidence from a derivation for an interpreted result.")
-    offset, document = bridge.enqueue(binding, event, category, title, {**fields, **scientific}, inputs)
+    replay_only = category == "claim" and (bool(readings) or cites_measurement) and assertion is None
+    offset = bridge.enqueue(binding, event, category, title, {**fields, **scientific}, inputs, replay_only=replay_only)
     local = bridge.archive(binding, offset)
     receipt = {"offset": offset, **destination, **bridge.status(binding, offset),
                **{key: value for key, value in local.items() if key == "local_retry"}}
@@ -254,7 +238,7 @@ def do_tool(name, arguments, search):
             receipt["review_pending"] = True
     reply = tool_result(receipt)
     if display and receipt["local_record"]:
-        details = record_details(document)
+        details = record_details(local["document"])
         if "review" in receipt:
             details["review"] = receipt["review"]
         reply.update(card_data(receipt, category, title, fields, details))
@@ -271,7 +255,7 @@ def context_output(binding, progress, projects):
         "For authorized R&D, follow naome-lab-research. Quietly capture question, method, measurements and "
         "evidence-linked claims as work progresses. Honor workspace recording permissions. On denial, continue "
         "without retrying the write. Routine work uses automatic hooks. Use lookup_research for analysis and "
-        "display tools for requested cards."
+        "set display for requested cards."
     )
     if progress["chat_pending_local"]:
         context += (f" Selected lab pending: {progress['pending_local']}. "
@@ -328,12 +312,12 @@ def hook(payload):
                 if type(response.get(key)) in (bool, int):
                     fields[key] = response[key]
         key = f"tool:{turn}:{call_id}"
-        offset, document = bridge.enqueue(binding, key, "observation", "Observed Codex tool completion", fields)
+        offset = bridge.enqueue(binding, key, "observation", "Observed Codex tool completion", fields)
         local = bridge.archive(binding, offset)
         receipt = local["local_record"]
         known_status = "exit_code" in fields or "isError" in fields
         succeeded = known_status and not fields.get("isError") and fields.get("exit_code", 0) == 0
-        if receipt and succeeded and not any(edge["role"] == "question" for edge in document["inputs"]):
+        if receipt and succeeded and not any(edge["role"] == "question" for edge in local["document"]["inputs"]):
             return {}
         context = f"NAOME observation {receipt}." if receipt else f"NAOME event {key} is in the pending local queue."
         return {"hookSpecificOutput": {
@@ -341,7 +325,7 @@ def hook(payload):
             "additionalContext": context,
         }}
     elif event in {"Stop", "Interrupt"}:
-        offset, _ = bridge.enqueue(binding, f"{event}:{turn}", "observation", "Observed Codex turn event",
+        offset = bridge.enqueue(binding, f"{event}:{turn}", "observation", "Observed Codex turn event",
                                 {"codex_turn": turn, "hook_event": event, "recorded_by": "Codex hook"})
         if event == "Interrupt":
             bridge.archive(binding, offset, budget=0.8)

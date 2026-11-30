@@ -28,7 +28,7 @@ def main():
 
         def hook(event, **extra):
             spec = hooks[event][0]["hooks"][0]
-            command = spec["commandWindows" if os.name == "nt" else "command"]
+            command = spec["command"]
             payload = {"hook_event_name": event, "cwd": str(work), "session_id": "launch",
                        "turn_id": "one", **extra}
             return json.loads(subprocess.check_output(command, shell=True, cwd=work, env=env, timeout=15,
