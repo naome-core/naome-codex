@@ -19,7 +19,7 @@ from evidence import execution_status, measurement, checked_statement, reading_v
 from project import PROJECT, create_project
 from research_view import inspect_research
 from research_card import (
-    RECENT_DETAILS_KEY, RESOURCE, TOOL_META, ResourceNotFound, card_data, read_resource, recent_card_data,
+    QUESTION_CONTENT_KEY, RECENT_DETAILS_KEY, RESOURCE, TOOL_META, ResourceNotFound, card_data, read_resource, recent_card_data,
 )
 
 ERRORS = (DeliveryError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.TimeoutExpired)
@@ -120,16 +120,21 @@ def show_record(bridge, binding, arguments, search):
     view = arguments.get("view", "record")
     if view not in ("record", "question") or "record_id" not in arguments:
         raise ValueError("Provide a record ID and use view=record or view=question.")
-    record = inspect_research(bridge, binding, {**arguments, "view": view}, search)
+    record = inspect_research(bridge, binding, {**arguments, "view": view}, search,
+                              include_question_content=view == "question")
     if view == "question":
-        return tool_result(record, card=True)
+        content = record.pop("card_content")
+        return {**tool_result(record, card=True), "_meta": {QUESTION_CONTENT_KEY: content}}
     fields = record["fields"]
     summary = fields.get("summary") or fields.get("statement")
     sources = fields.get("sources")
     category = fields.get("category")
     details = {name: record[name] for name in ("inputs", "linked_records", "measurement", "coverage", "review")
                if name in record}
-    reply = tool_result(record_view(record))
+    summary_record = record_view(record)
+    if "measurement" in summary_record:
+        details["measurement"] = summary_record["measurement"]
+    reply = tool_result(summary_record)
     reply.update(card_data({**record, "local_record": record["record_id"]},
                            category if isinstance(category, str) else record["kind"], record["title"],
                            {"summary": summary if isinstance(summary, str) else "",

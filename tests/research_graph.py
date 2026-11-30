@@ -81,7 +81,9 @@ def main():
         assert inspect(notice)["coverage"] == span(11, 13)
         assert inspect(generic)["inputs"] == [link("target", claim)]
         recent = call(env, "list_recent_research", binding_token=token, limit=10)
-        assert recent["_meta"]["naome/research-details"][measured]["measurement"] == reading
+        measurement_card = recent["_meta"]["naome/research-details"][measured]
+        assert measurement_card["measurement"] == reading
+        assert measurement_card["measurement_display"] == {"positions": ["-1", "12"], "unit": "um"}
 
         foreign_token, _ = prompt(env, other, "foreign-chat", "one")
         foreign = value(env, "capture_research", binding_token=foreign_token, category="question",
@@ -156,7 +158,8 @@ def predecessor_tasks():
                                             "fields": fields, "inputs": inputs}), encoding="utf-8")
             return cli(lab, "put", document)
 
-        question = put("question", "When did the bridge open?", {})
+        question_summary = "Establish the opening date from the original local register."
+        question = put("question", "When did the bridge open?", {"summary": question_summary})
         claim = put("claim", "Opening date", {"predicate": "historical-attribution"}, [link("question", question)])
         profile = put("profile", "Archive dating", {
             "predicate": "historical-attribution", "polarity": "pro", "reviewer_role": "archivist",
@@ -180,6 +183,8 @@ def predecessor_tasks():
         successor = cli(lab, "reassess", prior["id"], "--head", reassessment_head)
         assert any(t["message"] == task["message"] for t in successor["carried_open_tasks"]), successor
         assert all(t["message"] != task["message"] for t in successor["receipt"]["open_tasks"]), successor
+        conclusion = "The available register mentions the bridge but gives no opening date."
+        result = put("derivation", "What the register says", {"summary": conclusion}, [link("question", question)])
         pin = cli(lab, "snapshot", "Both assessments")
         settings = {"nao": str(NAO), "projects": {"study": {"workspace": str(work), "lab": str(lab), "search_head": pin}}}
         env = dict(os.environ, NAOME_CODEX_CONFIG=str(cfg), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
@@ -199,6 +204,9 @@ def predecessor_tasks():
         assert profile not in json.dumps(graph)
         shown = call(env, "show_research", **args)
         assert not shown["isError"] and shown["structuredContent"] == graph
+        assert shown["_meta"]["naome/question-content"] == {
+            question: {"summary": question_summary}, result: {"summary": conclusion},
+        }
 
         settings["projects"]["study"]["search_head"] = old_pin
         configure()

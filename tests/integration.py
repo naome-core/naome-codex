@@ -129,9 +129,9 @@ def main():
             assert "Routine work uses automatic hooks" in context and "lookup_research" in context
             assert re.search(r"binding_token [A-Za-z0-9_-]+", context)
 
-        uri = "ui://naome/research-card-v4.html"
+        uri = "ui://naome/research-card-v5.html"
         legacy_uri = "ui://naome/research-card-v1.html"
-        previous_uri = "ui://naome/research-card-v2.html"
+        previous_uri = "ui://naome/research-card-v4.html"
         responses = mcp([{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
                          {"method": "notifications/initialized"}, {"id": 2, "method": "tools/list"},
                          {"id": 3, "method": "resources/list"},
@@ -165,7 +165,7 @@ def main():
         assert resource["_meta"]["openai/widgetShowCodexWidgetInline"] is True
         assert resource["_meta"]["openai/widgetMinFrameHeight"] == 0
         assert resource["_meta"]["openai/widgetHeightHint"] == 104
-        assert "data:image/png;base64," in resource["text"] and "__NAOME_CARD_" not in resource["text"]
+        assert "__NAOME_CARD_" not in resource["text"]
         assert "ui/initialize" in resource["text"]
         assert responses[4]["error"]["code"] == -32002
         assert responses[5]["result"] == {"resourceTemplates": []}
