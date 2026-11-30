@@ -7,10 +7,13 @@ import time
 from archive_search import TIMEOUT, approved_snapshot, matches_scope, recheck_read, recheck_review, search_runtime
 from bridge import DeliveryError
 from claim_review import live_impact, review
-from evidence import ID, record_details
+from evidence import ID, reading_value, record_details
+from research_card import measurement_display
 
 LIMIT = 64
 TASK_LIMIT = 16
+CARD_TEXT_LIMIT = 8
+CARD_TEXT_KINDS = ("question", "closure", "derivation", "claim", "notice", "occurrence", "plan")
 RECORD_REFERENCE = re.compile(r"1:[012]:[0-9a-f]{64}")
 NATIVE_COVERAGE_REASONS = {
     "candidate_budget", "record_budget", "dependency_budget", "byte_budget", "unavailable_record", "unavailable_input",
@@ -97,7 +100,33 @@ def carried_task(task, visible):
             **{name: key[name] for name in ("argument", "condition") if key.get(name) in visible}}
 
 
-def inspect_research(bridge, binding, arguments, session):
+def question_card_content(rows, pinned):
+    candidates = [row for row in rows if row["kind"] in CARD_TEXT_KINDS]
+    candidates.sort(key=lambda row: CARD_TEXT_KINDS.index(row["kind"]))
+    content = {}
+    for row in candidates[:CARD_TEXT_LIMIT]:
+        identifier = row["record_id"]
+        document = pinned.document(identifier)
+        if document is None:
+            continue
+        fields = document["fields"]
+        display = {}
+        for key in ("summary", "statement", "reason", "note", "result", "detail"):
+            value = fields.get(key)
+            if isinstance(value, str) and value.strip():
+                display["summary"] = value
+                break
+        if row["kind"] == "occurrence":
+            try:
+                display["measurement"] = measurement_display(reading_value(document))
+            except ValueError:
+                pass
+        if display:
+            content[identifier] = display
+    return content
+
+
+def inspect_research(bridge, binding, arguments, session, *, include_question_content=False):
     view = arguments.get("view", "record")
     if "tool_call_id" in arguments:
         call_id = arguments["tool_call_id"]
@@ -168,6 +197,8 @@ def inspect_research(bridge, binding, arguments, session):
                 if row["review"]["limited_coverage"] and "claim_review_incomplete" not in data["coverage_reasons"]:
                     data["coverage_reasons"].append("claim_review_incomplete")
                     data["limited_coverage"] = True
+        if include_question_content:
+            result["card_content"] = question_card_content(data["records"], pinned)
     else:
         native = bridge.call(target["lab"], "impact", head, root, "--compact", "--budget", "512",
                              executable=executable, timeout=8)
