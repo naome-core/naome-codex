@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,7 @@ def sample(entry, count, codec):
         def hook(event, **kwargs):
             payload = {"hook_event_name": event, "cwd": str(work), "session_id": "routine", "turn_id": "sample", **kwargs}
             return json.loads(subprocess.check_output([sys.executable, entry, "hook"], env=env,
-                                                       input=json.dumps(payload), text=True, timeout=15))
+                                                       input=json.dumps(payload), encoding="utf-8", timeout=15))
 
         hook("UserPromptSubmit")
         tokens = 0
@@ -33,7 +34,7 @@ def sample(entry, count, codec):
                          tool_input={"cmd": "pwd"}, tool_response={"exit_code": 0})
             context = reply.get("hookSpecificOutput", {}).get("additionalContext", "")
             tokens += len(codec.encode_ordinary(context))
-        with sqlite3.connect(journal) as db:
+        with closing(sqlite3.connect(journal)) as db, db:
             events = db.execute("SELECT record FROM entry WHERE event GLOB 'tool:*' ORDER BY offset").fetchall()
         assert len(events) == len(set(events)) == count and all(row[0] for row in events)
         head = cli(lab, "snapshot", "Verify archived hook events")

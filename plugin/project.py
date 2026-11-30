@@ -1,6 +1,6 @@
 """Create a local project and enroll its lab in Naome."""
 
-import fcntl
+import errno
 import json
 import os
 import re
@@ -9,17 +9,21 @@ import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 
-from bridge import SUPPORT, Bridge, DeliveryError, archive_file, git_common_dir
+from bridge import Bridge, DeliveryError, archive_file, git_common_dir
+from local_paths import DATA_DIR
 
 PROJECT = r"[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?"
 DEFAULT_WORKSPACE_ROOT = Path.home() / "Documents" / "NAOME Projects"
-DEFAULT_ARCHIVE_ROOT = SUPPORT / "Archives"
+DEFAULT_ARCHIVE_ROOT = DATA_DIR / "Archives"
 
 
 def create_project(bridge, arguments):
     name = arguments.get("project")
     if not isinstance(name, str) or not re.fullmatch(PROJECT, name) or set(arguments) - {"project", "mode"}:
         raise ValueError("Provide a project name of 1–48 lowercase letters, digits, or internal hyphens.")
+    if os.name == "nt" and name in {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
+                                      *(f"lpt{i}" for i in range(1, 10))}:
+        raise ValueError("Choose a project name other than a reserved Windows device name.")
     if arguments.get("mode", "local") != "local":
         raise ValueError("Naome Codex creates local archive projects.")
 
@@ -27,8 +31,16 @@ def create_project(bridge, arguments):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.with_name("provisioning.lock").open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in (errno.EAGAIN, errno.EACCES, errno.EDEADLK):
+                raise
             raise DeliveryError("Another Naome project is being created. Retry in a moment.") from error
         bridge = Bridge()
         configured = bridge.config.get("projects", {})
@@ -94,16 +106,17 @@ def initialize_project(bridge, name):
 def enroll(bridge, name, project):
     path = bridge.config_path
     amended = {**bridge.config, "projects": {**bridge.config.get("projects", {}), name: project}}
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
-        temporary = Path(output.name)
-        try:
+    output = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    temporary = Path(output.name)
+    try:
+        with output:
             json.dump(amended, output, ensure_ascii=False, indent=2)
             output.write("\n")
             output.flush()
             os.fsync(output.fileno())
-            current = path.read_bytes() if path.is_file() else None
-            if bridge.config_bytes != current:
-                raise DeliveryError("The Naome configuration changed during setup. Retry the project creation.")
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        current = path.read_bytes() if path.is_file() else None
+        if bridge.config_bytes != current:
+            raise DeliveryError("The Naome configuration changed during setup. Retry the project creation.")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)

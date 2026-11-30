@@ -17,7 +17,7 @@ def catalog(path):
     if path.suffix == ".json":
         return json.loads(path.read_bytes())
     request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
-    return json.loads(subprocess.check_output([sys.executable, path, "mcp"], text=True, input=compact(request) + "\n"))["result"]
+    return json.loads(subprocess.check_output([sys.executable, path, "mcp"], encoding="utf-8", input=compact(request) + "\n"))["result"]
 
 
 def measure(baseline, candidate):

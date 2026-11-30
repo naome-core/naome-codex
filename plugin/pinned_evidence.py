@@ -35,7 +35,7 @@ class PinnedEvidence:
                 raw = self.call("show", self.head, identifier)
             except DeliveryError:
                 raw = None
-            self.documents[identifier] = raw if raw and raw.get("scope") == self.scope else None
+            self.documents[identifier] = raw if isinstance(raw, dict) and raw.get("scope") == self.scope else None
         return self.documents[identifier]
 
     def load_notices(self):

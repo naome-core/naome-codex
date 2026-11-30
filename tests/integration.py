@@ -5,17 +5,30 @@ import os
 import re
 import subprocess
 import sys
+import shutil
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "plugin" / "entry.py"
-NAO = Path(os.environ.get("NAO_TEST_BINARY", str(Path.home() / ".cargo/bin/nao")))
+NAO = Path(os.environ.get("NAO_TEST_BINARY", shutil.which("nao") or str(Path.home() / ".cargo/bin" / ("nao.exe" if os.name == "nt" else "nao"))))
 RELEASE = json.loads((ROOT / "plugin" / "protocol-release.json").read_text(encoding="utf-8"))
 
 
+def instrument_cli(script, code):
+    """Intercept selected calls in a fixture, forwarding the rest to the real release."""
+    script.write_text(f"#!{sys.executable}\n" + code + "\nimport subprocess\n"
+                      + f"sys.exit(subprocess.call([{str(NAO)!r}, *sys.argv[1:]]))\n", encoding="utf-8")
+    if os.name == "nt":
+        launcher = script.with_suffix(".cmd")
+        launcher.write_text(f'@"{sys.executable}" "%~dp0{script.name}" %*\n', encoding="utf-8")
+        return launcher
+    script.chmod(0o700)
+    return script
+
+
 def cli(lab, *args):
-    raw = subprocess.check_output([NAO, "--db", lab / "archive.sqlite", *args], text=True)
+    raw = subprocess.check_output([NAO, "--db", lab / "archive.sqlite", *args], encoding="utf-8")
     return json.loads(raw) if raw.strip() else None
 
 
@@ -26,7 +39,7 @@ def initialize(lab):
 
 def invoke(env, mode, payload):
     raw = subprocess.check_output([sys.executable, ENTRY, mode], input=json.dumps(payload) + "\n",
-                                  text=True, env=env, timeout=35)
+                                  encoding="utf-8", env=env, timeout=35)
     return json.loads(raw)
 
 
@@ -52,7 +65,7 @@ def prompt(env, workspace, session, turn):
 
 def main():
     expected_version = f"nao {RELEASE['protocol_version']}"
-    installed_version = subprocess.check_output([NAO, "--version"], text=True).strip()
+    installed_version = subprocess.check_output([NAO, "--version"], encoding="utf-8").strip()
     assert installed_version == expected_version, f"Expected {expected_version}, found {installed_version}"
     with tempfile.TemporaryDirectory(prefix="naome-codex-integration-") as scratch:
         temp = Path(scratch)
@@ -79,12 +92,12 @@ def main():
             payload = {"hook_event_name": event, "cwd": str(workspace),
                        "session_id": session, "turn_id": "turn-one", **extra}
             return json.loads(subprocess.check_output(
-                [sys.executable, ENTRY, "hook"], input=json.dumps(payload), text=True, env=env,
+                [sys.executable, ENTRY, "hook"], input=json.dumps(payload), encoding="utf-8", env=env,
             ))
 
         def mcp(messages):
             wire = "".join(json.dumps({"jsonrpc": "2.0", **item}) + "\n" for item in messages)
-            output = subprocess.check_output([sys.executable, ENTRY, "mcp"], input=wire, text=True, env=env)
+            output = subprocess.check_output([sys.executable, ENTRY, "mcp"], input=wire, encoding="utf-8", env=env)
             return [json.loads(line) for line in output.splitlines()]
 
         def call_tool(name, token, **kwargs):
@@ -133,17 +146,15 @@ def main():
         assert responses[0]["result"]["serverInfo"]["version"] == manifest["version"]
         descriptors = {item["name"]: item for item in responses[1]["result"]["tools"]}
         assert descriptors.keys() == {
-            "create_project", "research_status", "select_lab", "list_recent_research", "search_research",
+            "create_project", "research_status", "select_lab", "resume_research",
             "lookup_research", "inspect_research", "assess_research", "capture_research", "retry_research_delivery",
         }
-        assert descriptors["search_research"]["annotations"]["readOnlyHint"] is True
-        assert descriptors["list_recent_research"]["annotations"]["readOnlyHint"] is True
+        assert descriptors["lookup_research"]["annotations"]["readOnlyHint"] is True
         assert descriptors["capture_research"]["annotations"]["readOnlyHint"] is False
         assert "record_research" not in descriptors
-        assert descriptors["lookup_research"]["annotations"] == descriptors["search_research"]["annotations"]
         assert descriptors["capture_research"]["inputSchema"]["properties"]["delivery"]["enum"] == ["local"]
         card_tools = {name: item["_meta"] for name, item in descriptors.items() if "_meta" in item}
-        assert card_tools.keys() == {"capture_research", "list_recent_research", "search_research"}
+        assert card_tools.keys() == {"capture_research", "lookup_research"}
         assert all(meta == {"ui": {"resourceUri": uri}, "openai/ui": {"preferredModelDisplayMode": "inline"}}
                    for meta in card_tools.values())
         mime = "text/html;profile=mcp-app"
@@ -235,6 +246,8 @@ def main():
         recent_result = call_tool("list_recent_research", reader, limit=10)
         assert not recent_result["isError"], recent_result
         recent = json.loads(recent_result["content"][0]["text"])
+        displayed = call_tool("lookup_research", reader, limit=10, display=True)
+        assert all(displayed[key] == recent_result[key] for key in ("structuredContent", "_meta"))
         assert recent_result["structuredContent"] == recent
         assert recent_result["_meta"] == {"naome/research-details": {
             record: {"summary": summary.strip(), "sources": sources, "linked_records": [origin]},
@@ -251,7 +264,7 @@ def main():
         }
         assert summary.strip() not in json.dumps(recent)
         assert sources[0] not in json.dumps(recent)
-        background = call_tool("lookup_research", reader)
+        background = call_tool("lookup_research", reader, detail="full")
         assert set(background) == {"isError", "content"} and not background["isError"]
         lookup, = json.loads(background["content"][0]["text"])["records"]
         assert (lookup["record_id"], lookup["summary"], lookup["sources"], lookup["linked_records"]) == (
@@ -302,8 +315,9 @@ def main():
         assert (selected["project"], selected["lab"]) == ("other-research", "default")
         assert [item["record_id"] for item in selected["records"]] == [other_record]
         search = call_tool("search_research", reader, query=other_record, **other_target)["structuredContent"]
+        assert search == call_tool("lookup_research", reader, query=other_record, display=True, **other_target)["structuredContent"]
         assert search["project"] == "other-research" and search["hits"][0]["record_id"] == other_record
-        background = call_tool("lookup_research", reader, query=other_record, **other_target)
+        background = call_tool("lookup_research", reader, query=other_record, detail="full", **other_target)
         assert set(background) == {"isError", "content"} and not background["isError"]
         assert json.loads(background["content"][0]["text"]) == search
         failed, body = tool("search_research", reader, query=record, **other_target)
@@ -345,7 +359,7 @@ def main():
         assert hook("PostToolUse", linked, "reader-session", **event) == {}
         quiet = call_tool("inspect_research", hook_token, tool_call_id="linked")
         quiet_record = json.loads(quiet["content"][0]["text"])
-        assert quiet_record["fields"]["tool_call_id"] == "linked"
+        assert quiet_record["tool_call_id"] == "linked" and quiet_record["execution_status"] == "succeeded"
         assert call_tool("inspect_research", other_token, tool_call_id="linked")["isError"]
         failed = hook("PostToolUse", linked, "reader-session", **{**event, "tool_use_id": "failure",
                                                                    "tool_response": {"exit_code": 1}})

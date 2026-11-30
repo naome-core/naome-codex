@@ -7,7 +7,7 @@ from collections import defaultdict
 from evidence import ID, coverage, evaluate_assertion, reading_value
 
 LIMIT = 128
-DEPENDENCIES = ("reading", "source-input", "occurrence", "evidence", "references")
+DEPENDENCIES = ("reading", "source-input", "occurrence", "evidence", "references", "payload")
 LOCAL = " JOIN entry e ON e.record={} JOIN binding b ON b.session=e.session AND b.project=? AND b.lab=? "
 
 
@@ -109,7 +109,9 @@ class ReviewGraph:
                     except (TypeError, ValueError):
                         pass
                 uses[target].append(extent)
-                if target.startswith("1:0:") and target not in seen:
+                # Captured payload descriptors terminate acquisition at the verified bytes.
+                # Keep the descriptor in uses so a notice against it still reaches the claim.
+                if edge["role"] != "payload" and target.startswith("1:0:") and target not in seen:
                     pending.append(target)
         targets = seen | uses.keys()
         limited |= bool(set(pending) - seen)
@@ -266,7 +268,7 @@ def assess(bridge, binding, claim, *, replay_existing=False):
         return result
 
     def put(kind, subject, scope, fields, inputs):
-        return call("put", "/dev/stdin", input_text=json.dumps(dict(
+        return call("put", input_text=json.dumps(dict(
             kind=kind, subject=subject, scope=scope, fields=fields, inputs=inputs)))
 
     policy = put("policy", "Codex recorded arithmetic only", "research-policy", {"keys": {}}, [])
@@ -282,7 +284,7 @@ def assess(bridge, binding, claim, *, replay_existing=False):
         roots = [argument, policy, *previous]
         horizon = call("snapshot", "Codex recorded arithmetic", *(part for rid in roots for part in ("--root", rid)))
         query = {"target": claim, "arguments": [argument], "policy": policy, "budget": 1024, "previous_receipts": previous}
-        output = call("assess", horizon, "/dev/stdin", input_text=json.dumps(query))
+        output = call("assess", horizon, input_text=json.dumps(query))
         receipt = output["id"]
         if not ID.fullmatch(receipt) or not call("replay", receipt, "--require-match")["matches"]:
             raise ValueError("The native assessment could not be replayed.")

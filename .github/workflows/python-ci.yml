@@ -45,13 +45,25 @@ jobs:
         run: node tests/research_card.mjs
 
   integration:
-    name: Python integration (macOS ARM64, ${{ matrix.python }})
-    runs-on: macos-15
+    name: Python integration (${{ matrix.platform }}, ${{ matrix.python }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         python: ['3.9', '3.15']
+        platform: ['macOS ARM64', 'Windows x64', 'Linux x64']
+        include:
+          - platform: macOS ARM64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            checksum: macos_arm64_sha256
+          - platform: Linux x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            checksum: linux_x64_sha256
+          - platform: Windows x64
+            runner: windows-2022
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,13 +71,17 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - name: Install the pinned NAOME Protocol release
+      - name: Install the pinned NAOME Protocol release for Unix
+        if: runner.os != 'Windows'
+        env:
+          PROTOCOL_TARGET: ${{ matrix.target }}
+          PROTOCOL_CHECKSUM: ${{ matrix.checksum }}
         shell: bash
         run: |
           release=plugin/protocol-release.json
           protocol_version=$(jq -er '.protocol_version | strings | select(length > 0)' "$release")
-          sha256=$(jq -er '.macos_arm64_sha256 | strings | select(test("^[0-9a-f]{64}$"))' "$release")
-          asset="nao-v${protocol_version}-aarch64-apple-darwin.tar.gz"
+          sha256=$(jq -er --arg key "$PROTOCOL_CHECKSUM" '.[$key] | strings | select(test("^[0-9a-f]{64}$"))' "$release")
+          asset="nao-v${protocol_version}-${PROTOCOL_TARGET}.tar.gz"
           directory=$(mktemp -d "$RUNNER_TEMP/nao.XXXXXX")
           curl --fail --location --silent --show-error --retry 3 \
             --output "$directory/$asset" \
@@ -73,13 +89,51 @@ jobs:
           printf '%s  %s\n' "$sha256" "$directory/$asset" | shasum -a 256 -c
           tar -xzf "$directory/$asset" -C "$directory" ./nao
           printf 'NAO_TEST_BINARY=%s\n' "$directory/nao" >> "$GITHUB_ENV"
-      - name: Run integration tests
+      - name: Install the pinned NAOME Protocol release for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
+          $release = Get-Content plugin/protocol-release.json -Raw | ConvertFrom-Json
+          $tag = "v$($release.protocol_version)"
+          $asset = "nao-$tag-x86_64-pc-windows-msvc.zip"
+          $zip = Join-Path $env:RUNNER_TEMP $asset
+          Invoke-WebRequest "https://github.com/naome-core/naome-protocol/releases/download/$tag/$asset" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $release.windows_x64_sha256) {
+            throw "Protocol release checksum mismatch."
+          }
+          $directory = Join-Path $env:RUNNER_TEMP 'NAOME Protocol'
+          Expand-Archive $zip $directory
+          "NAO_TEST_BINARY=$directory\nao.exe" >> $env:GITHUB_ENV
+      - name: Run integration tests
+        shell: bash
+        run: |
+          python tests/plugin_launch.py
           python tests/integration.py
           python tests/research_graph.py
           python tests/measurement_review.py
           python tests/correction_review.py
           python tests/archive_search.py
+          python tests/agent_responses.py
+          python tests/experiment_capture.py
+          python tests/journal_context.py
+          python tests/platform_runtime.py
           python tests/turn_routing.py
           python tests/project_setup.py
           python tests/legacy_archives.py
+      - name: Verify Windows marketplace installation with Codex
+        if: runner.os == 'Windows' && matrix.python == '3.15'
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'codex-host'
+          npm install --prefix $prefix --no-save --no-audit --no-fund @openai/codex@0.172.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $executables = @(Get-ChildItem "$prefix/node_modules/@openai/codex-win32-x64" -Recurse -Filter codex.exe)
+          if ($executables.Count -ne 1) { throw "Expected one native Codex executable." }
+          python tests/codex_host.py $executables[0].FullName
+      - name: Verify Unix marketplace installation with Codex
+        if: runner.os != 'Windows' && matrix.python == '3.15'
+        shell: bash
+        run: |
+          prefix="$RUNNER_TEMP/codex-host"
+          npm install --prefix "$prefix" --no-save --no-audit --no-fund @openai/codex@0.172.0
+          python tests/codex_host.py "$prefix/node_modules/.bin/codex"

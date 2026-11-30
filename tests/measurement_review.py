@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import closing
 import tempfile
 from pathlib import Path
 
@@ -37,7 +38,7 @@ def main():
             return value(env, "inspect_research", binding_token=token, record_id=rid, view=view)
 
         def count():
-            with sqlite3.connect(journal) as db:
+            with closing(sqlite3.connect(journal)) as db, db:
                 return db.execute("SELECT count(*) FROM entry").fetchone()[0]
 
         note("question", "Did the audited length difference exceed ten tokens?")

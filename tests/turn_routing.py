@@ -3,11 +3,11 @@
 import json
 import os
 import sqlite3
-import sys
+from contextlib import closing
 import tempfile
 from pathlib import Path
 
-from integration import NAO, cli, initialize, invoke, prompt, value
+from integration import NAO, cli, initialize, instrument_cli, invoke, prompt, value
 
 
 def main():
@@ -18,17 +18,13 @@ def main():
         for lab in (lab_a, lab_b):
             initialize(lab)
         config, journal, hold = (root / name for name in ("config.json", "journal.sqlite", "hold"))
-        wrapper = root / "protocol-wrapper"
-        wrapper.write_text(
-            f"#!{sys.executable}\n"
+        wrapper = instrument_cli(root / "protocol-wrapper.py",
             "import os, sys\n"
             "from pathlib import Path\n"
             "args = sys.argv[1:]\n"
             f"if args[1:3] == [{str(lab_b / 'archive.sqlite')!r}, 'put'] and Path({str(hold)!r}).exists():\n"
             "    sys.exit(72)\n"
-            f"os.execv({str(NAO)!r}, [{str(NAO)!r}, *args])\n"
         )
-        wrapper.chmod(0o700)
         settings = {"nao": str(wrapper), "projects": {"fixture": {
             "workspace": str(workspace), "default_lab": "A",
             "labs": {"A": {"directory": str(lab_a)}, "B": {"directory": str(lab_b)}},
@@ -87,7 +83,7 @@ def main():
         head = cli(lab_b, "snapshot", "Archive B", "--root", selected["record_id"])
         assert cli(lab_b, "show", head, selected["record_id"])["subject"] == "Evidence for B"
         assert value(env, "list_recent_research", binding_token=a2)["records"][0]["record_id"] == first["local_record"]
-        with sqlite3.connect(journal) as db:
+        with closing(sqlite3.connect(journal)) as db, db:
             assert db.execute("SELECT count(*) FROM entry WHERE record IS NULL").fetchone()[0] == 0
 
         del project["default_lab"]
@@ -97,7 +93,7 @@ def main():
         assert "Use select_lab" in value(env, "record_research", error=True, binding_token=unselected,
                                         category="hypothesis", title="Needs a lab", summary="No default.", sources=[])
         value(env, "select_lab", binding_token=unselected, lab="B", remember=True)
-        lookup = value(env, "inspect_research", binding_token=unselected, tool_call_id="late")
+        lookup = value(env, "inspect_research", binding_token=unselected, tool_call_id="late", view="record")
         assert lookup["fields"]["codex_turn"] == "two" and lookup["lab"] == "B"
         _, remembered = prompt(env, workspace, session, "five")
         assert "selected lab B" in remembered

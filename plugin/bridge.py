@@ -8,14 +8,16 @@ import shutil
 import sqlite3
 import subprocess
 import time
-from contextlib import contextmanager
+import tempfile
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from claim_review import assess, initial_readings, review, review_correction
 from evidence import ID, KINDS, SUPPORT_ROLES, TARGET_KINDS, reading_value, record_details
+from local_paths import CONFIG_DIR, STATE_DIR
+from study import check_route, event_context
 from routing import configured_labs, named_lab
 
-SUPPORT = Path.home() / "Library/Application Support/NAOME Codex"
 PROTOCOL_VERSION = json.loads(Path(__file__).with_name("protocol-release.json").read_text())["protocol_version"]
 
 
@@ -53,24 +55,34 @@ def wrong_cli(executable):
 def git_common_dir(directory):
     result = subprocess.run(
         ["git", "-C", str(directory), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        capture_output=True, text=True, timeout=1,
+        capture_output=True, encoding="utf-8", timeout=1,
     )
     return Path(result.stdout.strip()).resolve() if result.returncode == 0 else None
 
 
 class Bridge:
     def __init__(self):
-        self.config_path = Path(os.environ.get("NAOME_CODEX_CONFIG", str(SUPPORT / "config.json"))).resolve()
+        self.config_path = Path(os.environ.get("NAOME_CODEX_CONFIG", str(CONFIG_DIR / "config.json"))).resolve()
         self.config_bytes = self.config_path.read_bytes() if self.config_path.is_file() else None
         self.config = json.loads(self.config_bytes) if self.config_bytes is not None else {}
-        self.state = Path(os.environ.get("NAOME_CODEX_STATE", str(SUPPORT / "journal.sqlite")))
+        self.state = Path(os.environ.get("NAOME_CODEX_STATE", str(STATE_DIR / "journal.sqlite")))
         self.review_snapshots = {}
         self.projects = {}
         self.project_names = {}
         self.project_scopes = {}
-        for name, project in self.config.get("projects", {}).items():
+        if not isinstance(self.config, dict):
+            raise ValueError("Naome config.json must contain an object.")
+        projects = self.config.get("projects", {})
+        if not isinstance(projects, dict):
+            raise ValueError("Naome config.json field projects must be an object keyed by project name.")
+        for setting in ("provisioning", "search"):
+            if setting in self.config and not isinstance(self.config[setting], dict):
+                raise ValueError(f"Naome config.json field {setting} must be an object.")
+        for name, project in projects.items():
             if not isinstance(project, dict):
                 raise ValueError("Each configured Naome project must be an object.")
+            if not isinstance(project.get("workspace"), str) or not Path(project["workspace"]).is_absolute():
+                raise ValueError(f"Configure an absolute workspace path for Naome project {name}.")
             scope = project.get("archive_scope", name)
             if (not isinstance(scope, str) or not scope or scope in self.projects
                     or name.casefold() in self.project_scopes):
@@ -81,7 +93,7 @@ class Bridge:
         configured = self.config.get("nao")
         if configured is None:
             executable = shutil.which("nao")
-            self.nao = Path(executable).resolve() if executable else Path.home() / ".cargo/bin/nao"
+            self.nao = Path(executable).resolve() if executable else Path.home() / ".cargo/bin" / ("nao.exe" if os.name == "nt" else "nao")
         else:
             self.nao = Path(configured)
             if not self.nao.is_absolute():
@@ -136,10 +148,35 @@ class Bridge:
                     );
                     CREATE TABLE IF NOT EXISTS turn_route (
                         session TEXT NOT NULL, turn TEXT NOT NULL, destination TEXT, lab_name TEXT,
-                        token TEXT UNIQUE, issue TEXT, PRIMARY KEY(session, turn)
+                        token TEXT UNIQUE, issue TEXT, cwd TEXT, PRIMARY KEY(session, turn)
                     );
                 """)
                 db.executescript("""
+                    CREATE TABLE IF NOT EXISTS measurement_payload (
+                        session TEXT, offset INTEGER, bytes BLOB NOT NULL, PRIMARY KEY(session,offset)
+                    ) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS resumed_study (
+                        session TEXT, turn TEXT, question INTEGER NOT NULL, plan INTEGER, after_offset INTEGER NOT NULL,
+                        PRIMARY KEY(session,turn)
+                    ) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS tool_start (
+                        session TEXT, turn TEXT, call_id TEXT, tool TEXT NOT NULL, question INTEGER, plan INTEGER,
+                        PRIMARY KEY(session,turn,call_id)
+                    ) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS pending_context (
+                        session TEXT NOT NULL, child INTEGER NOT NULL, parent INTEGER NOT NULL, role TEXT NOT NULL,
+                        PRIMARY KEY(session,child,role), CHECK(parent < child)
+                    ) WITHOUT ROWID;
+                    CREATE INDEX IF NOT EXISTS context_parent ON pending_context(session,parent);
+                    CREATE TRIGGER IF NOT EXISTS resolve_context AFTER UPDATE OF record ON entry
+                    WHEN OLD.record IS NULL AND NEW.record IS NOT NULL BEGIN
+                        UPDATE entry SET document = json_insert(document, '$.inputs[#]', json_object(
+                            'role', (SELECT role FROM pending_context WHERE session=NEW.session
+                                     AND parent=NEW.offset AND child=entry.offset), 'target', NEW.record))
+                        WHERE session=NEW.session AND record IS NULL AND offset IN
+                            (SELECT child FROM pending_context WHERE session=NEW.session AND parent=NEW.offset);
+                        DELETE FROM pending_context WHERE session=NEW.session AND parent=NEW.offset;
+                    END;
                     CREATE TABLE IF NOT EXISTS journal_link (
                         owner TEXT, role TEXT, target TEXT, qualifier TEXT,
                         PRIMARY KEY(owner,role,target,qualifier)
@@ -161,6 +198,11 @@ class Bridge:
                         PRIMARY KEY(project,lab,claim,reading,notice)
                     );
                 """)
+                if "cwd" not in {row[1] for row in db.execute("PRAGMA table_info(turn_route)")}:
+                    db.execute("BEGIN IMMEDIATE")
+                    if "cwd" not in {row[1] for row in db.execute("PRAGMA table_info(turn_route)")}:
+                        db.execute("ALTER TABLE turn_route ADD COLUMN cwd TEXT")
+                    db.commit()
                 if not db.execute("SELECT 1 FROM journal_migration WHERE name='input-links'").fetchone():
                     db.execute("BEGIN IMMEDIATE")
                     db.execute("""INSERT OR IGNORE INTO journal_link
@@ -193,18 +235,32 @@ class Bridge:
         finally:
             db.close()
 
-    def call(self, lab, *args, executable=None, input_text=None, timeout=2):
+    def call(self, lab, *args, executable=None, input_text=None, input_bytes=None, after_input=(), timeout=2):
         executable = executable or self.nao
         try:
-            result = subprocess.run(
-                archive_command(executable, lab, *args), input=input_text, capture_output=True, encoding="utf-8", timeout=timeout,
-            )
+            with ExitStack() as cleanup:
+                if input_text is not None:
+                    input_bytes = input_text.encode("utf-8")
+                if input_bytes is not None:
+                    if os.name == "nt":
+                        # Windows removes a delete-on-close file even if the hook is terminated.
+                        directory = STATE_DIR / "Inputs"
+                        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        document = cleanup.enter_context(tempfile.NamedTemporaryFile(dir=directory, suffix=".json"))
+                        document.write(input_bytes)
+                        document.flush()
+                        args = (*args, document.name, *after_input)
+                        input_bytes = None
+                    else:
+                        args = (*args, "/dev/stdin", *after_input)
+                result = subprocess.run(archive_command(executable, lab, *args), input=input_bytes,
+                                        capture_output=True, timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as error:
             raise DeliveryError(f"The standalone NAOME Protocol CLI at {executable} is unavailable or timed out.") from error
         if result.returncode:
-            if result.stderr.strip() == "Error: unsupported archive layout":
+            if result.stderr.strip() == b"Error: unsupported archive layout":
                 raise UnsupportedArchiveLayout()
-            if "unexpected argument '--db'" in result.stderr:
+            if b"unexpected argument '--db'" in result.stderr:
                 raise DeliveryError(wrong_cli(executable))
             raise DeliveryError("NAOME Protocol did not accept the command. Queued records are retained.")
         try:
@@ -236,7 +292,7 @@ class Bridge:
         # The route supplies the Codex session and its selected destination.
         return db.execute(
             "SELECT b.session, COALESCE(b.project,c.project) AS project, b.lab, t.session AS codex_session, t.turn, "
-            "t.lab_name, t.token, c.project AS workspace_project FROM turn_route t "
+            "t.lab_name, t.token, t.cwd, c.project AS workspace_project FROM turn_route t "
             "JOIN conversation c ON t.session=c.session LEFT JOIN binding b ON t.destination=b.session "
             f"WHERE t.token IS NOT NULL AND {where}", parameters,
         ).fetchone()
@@ -299,7 +355,7 @@ class Bridge:
         return {"project": project, "project_name": self.project_names[project],
                 "lab": lab["path"], "lab_name": lab["name"]}
 
-    def begin_turn(self, project, session, turn):
+    def begin_turn(self, project, session, turn, cwd):
         with self.open() as db:
             db.execute("BEGIN IMMEDIATE")
             legacy = db.execute("SELECT project, lab FROM binding WHERE session=?", (session,)).fetchone()
@@ -327,6 +383,8 @@ class Bridge:
             binding = db.execute("SELECT * FROM binding WHERE session=?", (row["destination"],)).fetchone()
             if binding and (binding["project"] != project or not self.lab_allowed(binding)):
                 return None, "This turn's workspace lab is no longer configured."
+            db.execute("UPDATE turn_route SET cwd=? WHERE session=? AND turn=? AND cwd IS NULL",
+                       (str(Path(cwd).resolve()), session, turn))
             if not row["token"]:
                 db.execute("UPDATE turn_route SET token=? WHERE session=? AND turn=?",
                            (secrets.token_urlsafe(24), session, turn))
@@ -359,7 +417,9 @@ class Bridge:
                     "SELECT 1 FROM entry WHERE session=? AND json_extract(document, '$.fields.codex_turn')=? LIMIT 1",
                     (active["session"], turn),
                 ).fetchone()
-                if captured:
+                started = db.execute("SELECT 1 FROM tool_start WHERE session=? AND turn=? LIMIT 1",
+                                     (active["session"], turn)).fetchone()
+                if captured or started:
                     raise ValueError("Select the lab before recording evidence in this turn.")
                 db.execute("UPDATE turn_route SET destination=?,lab_name=? WHERE session=? AND turn=?",
                            (destination, lab["name"], session, turn))
@@ -432,26 +492,7 @@ class Bridge:
 
         return documents
 
-    @staticmethod
-    def research_context(db, binding, category, inputs):
-        if category in {"question", "correction"} or any(edge["role"] in ("question", "plan") for edge in inputs):
-            return []
-        params = (binding["session"], binding["turn"])
-        select = ("SELECT record,offset,document FROM entry WHERE session=? AND event GLOB 'research:*' "
-                  "AND json_extract(document,'$.fields.codex_turn')=? ")
-        question = db.execute(select + "AND json_extract(document,'$.kind')='question' ORDER BY offset DESC LIMIT 1",
-                              params).fetchone()
-        if not question or not question["record"]:
-            return []
-        context = [{"role": "question", "target": question["record"]}]
-        if category != "method":
-            plan = db.execute(select + "AND json_extract(document,'$.kind')='plan' AND offset>? "
-                              "ORDER BY offset DESC LIMIT 1", (*params, question["offset"])).fetchone()
-            if plan and plan["record"] and context[0] in json.loads(plan["document"])["inputs"]:
-                context.append({"role": "plan", "target": plan["record"]})
-        return context
-
-    def enqueue(self, binding, event, category, subject, fields, inputs=()):
+    def enqueue(self, binding, event, category, subject, fields, inputs=(), *, replay_only=False, tool_reading=None, payload=None):
         document = {
             "kind": KINDS[category], "subject": subject, "scope": binding["project"],
             "fields": {**fields, "category": category, "codex_session": binding["codex_session"],
@@ -461,34 +502,60 @@ class Bridge:
         session = binding["session"]
         with self.open() as db:
             db.execute("BEGIN IMMEDIATE")
-            route = db.execute("SELECT t.destination,c.active_turn FROM turn_route t "
-                               "JOIN conversation c ON c.session=t.session WHERE t.session=? AND t.turn=?",
-                               (binding["codex_session"], binding["turn"])).fetchone()
             research = event.startswith("research:")
-            if (not route or route["destination"] != session
-                    or (research and route["active_turn"] != binding["turn"])):
-                raise DeliveryError("The lab or active turn changed. Retry capture using the selected lab.")
+            check_route(db, binding, active=research)
+            call_id = fields.get("tool_call_id") if event.startswith("tool:") else None
+            context, basis = event_context(db, binding, category, inputs, call_id, fields.get("tool_name"))
+            edges = [{"role": role, "target": parent["record"]} for role, parent in context if parent["record"]]
+            pending = [(role, parent["offset"]) for role, parent in context if not parent["record"]]
             old = db.execute("SELECT offset, document FROM entry WHERE session=? AND event=?",
                              (session, event)).fetchone()
+            if research and context:
+                # Preserve retries of entries created before automatic context was part of the identity.
+                if old and not pending and json.loads(old["document"])["inputs"] == [*inputs, *edges]:
+                    return old["offset"]
+                event = "research:" + digest([event, [(role, parent["offset"]) for role, parent in context]])
+                document["fields"]["event_key"] = event
+                old = db.execute("SELECT offset, document FROM entry WHERE session=? AND event=?",
+                                 (session, event)).fetchone()
             if old:
-                # MCP event IDs hash the explicit request. Hook IDs are supplied by Codex.
-                # Keep the original context when a hook is replayed after the question changes.
                 saved = json.loads(old["document"])
-                if not research and any(saved[key] != document[key] for key in ("kind", "subject", "scope", "fields")):
+                if call_id:
+                    identity = ("tool_name", "tool_input_sha256", "tool_response_sha256")
+                    if any(saved["fields"].get(k) != fields[k] for k in identity):
+                        raise ValueError("This event identity already refers to different content.")
+                elif not research and any(saved["fields"].get(k) != value for k, value in fields.items()):
                     raise ValueError("This event identity already refers to different content.")
-                return old["offset"], saved
+                return old["offset"]
+            if replay_only:
+                raise ValueError("A direct measurement claim needs an assertion. Use evidence from a derivation for an interpreted result.")
             if category == "claim" and fields.get("assertion"):
                 reading = initial_readings(document)[0]
                 checked = review(db, binding, reading, {"fields": {}, "inputs": []}, self.review_snapshot(binding))
                 if checked["notices"]:
                     raise ValueError("The cited reading has a correction. Review the evidence and cite the replacement.")
-            document["inputs"].extend(self.research_context(db, binding, category, inputs))
+            if call_id:
+                document["fields"]["context_basis"] = basis
+                if context and tool_reading is not None:
+                    document["subject"] = tool_reading.get("quantity") or tool_reading["gauge"]
+                    document["fields"].update(tool_reading, category="measurement", acquisition="tool_structured_content")
+                db.execute("DELETE FROM tool_start WHERE session=? AND turn=? AND call_id=?",
+                           (session, binding["turn"], call_id))
+            if fields.get("hook_event") in ("Stop", "Interrupt"):
+                outstanding = self.unmatched_starts(db, binding)
+                if outstanding:
+                    document["fields"]["unmatched_tool_starts"] = outstanding
+            document["inputs"].extend(edges)
             body = encode(document)
             offset = db.execute("SELECT COALESCE(MAX(offset)+1,0) FROM entry WHERE session=?",
                                 (session,)).fetchone()[0]
             db.execute("INSERT INTO entry(session,offset,event,document) VALUES (?,?,?,?)",
                        (session, offset, event, body))
-        return offset, document
+            if payload is not None:
+                db.execute("INSERT INTO measurement_payload VALUES (?,?,?)", (session, offset, payload))
+            db.executemany("INSERT INTO pending_context(session,child,parent,role) VALUES (?,?,?,?)",
+                           ((session, offset, parent, role) for role, parent in pending))
+        return offset
 
     @staticmethod
     def document(row):
@@ -498,6 +565,11 @@ class Bridge:
         if "job" in row.keys() and row["job"]:
             document["fields"]["naome_job"] = row["job"]
         return document
+
+    @staticmethod
+    def unmatched_starts(db, binding):
+        return db.execute("SELECT count(*) FROM tool_start WHERE session=? AND turn=?",
+                          (binding["session"], binding["turn"])).fetchone()[0]
 
     def status(self, binding, offset=None, *, include_chat=False):
         session = binding["session"]
@@ -516,6 +588,9 @@ class Bridge:
                 record = db.execute("SELECT record FROM entry WHERE session=? AND offset=?", (session, offset)).fetchone()
             progress = {"pending_local": local, "local_record": record[0] if record else None}
             if include_chat:
+                unmatched = self.unmatched_starts(db, binding)
+                if unmatched:
+                    progress["unmatched_tool_starts"] = unmatched
                 destinations = self.pending_destinations(db, binding)
                 progress["chat_pending_reviews"] = db.execute(
                     "SELECT count(*) FROM pending_review p JOIN binding b USING(session) WHERE b.project=? "
@@ -530,7 +605,8 @@ class Bridge:
         with self.open() as db:
             rows = db.execute(
                 "SELECT e.record, e.document, e.captured_at FROM binding b JOIN entry e USING(session) "
-                "WHERE b.project=? AND b.lab=? AND e.record IS NOT NULL AND e.event GLOB 'research:*' "
+                "WHERE b.project=? AND b.lab=? AND e.record IS NOT NULL "
+                "AND (e.event GLOB 'research:*' OR json_extract(e.document,'$.fields.acquisition')='tool_structured_content') "
                 "ORDER BY e.captured_at DESC, e.rowid DESC LIMIT ?",
                 (binding["project"], binding["lab"], limit),
             ).fetchall()
@@ -553,52 +629,64 @@ class Bridge:
         session = binding["session"]
         with self.open() as db:
             if offset is None:
-                rows = db.execute(
-                    "SELECT * FROM entry WHERE session=? AND record IS NULL ORDER BY offset LIMIT 16",
-                    (session,),
-                ).fetchall()
+                offsets = [row[0] for row in db.execute(
+                    "SELECT offset FROM entry WHERE session=? AND record IS NULL ORDER BY offset LIMIT 16", (session,))]
             else:
-                row = db.execute("SELECT * FROM entry WHERE session=? AND offset=?", (session, offset)).fetchone()
-                if not row or row["record"] is not None:
-                    return {"local_record": row["record"] if row else None}
-                rows = (row,)
-        lab = self.configured_lab(binding)
-        if lab:
-            result = self.archive_rows(lab, rows, budget)
-        else:
-            result = {"local_retry": "The original lab is no longer configured."}
-        if offset is not None:
-            with self.open() as db:
-                row = db.execute("SELECT record FROM entry WHERE session=? AND offset=?", (session, offset)).fetchone()
-            result["local_record"] = row["record"] if row else None
+                offsets = [offset]
+            result = {}
+            deadline = time.monotonic() + budget
+            for position in offsets:
+                if time.monotonic() >= deadline:
+                    break
+                # A parent's acknowledgment atomically fills the child's inputs and removes its pending links.
+                row = db.execute("SELECT entry.*, (SELECT bytes FROM measurement_payload p WHERE p.session=entry.session "
+                                 "AND p.offset=entry.offset) AS payload FROM entry "
+                                 "WHERE session=? AND offset=? AND record IS NULL AND NOT EXISTS "
+                                 "(SELECT 1 FROM pending_context WHERE session=entry.session AND child=entry.offset)",
+                                 (session, position)).fetchone()
+                if row is None:
+                    continue
+                lab = self.configured_lab(binding)
+                if not lab:
+                    result["local_retry"] = "The original lab is no longer configured."
+                    break
+                try:
+                    self.require_lab(lab["path"])
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    document = self.document(row)
+                    payload = row["payload"]
+                    if payload:
+                        descriptor = self.call(lab["path"], "capture", executable=lab["nao"], input_bytes=payload,
+                                               after_input=("application/json",), timeout=min(1.5, remaining))
+                        if not isinstance(descriptor, str) or not ID.fullmatch(descriptor):
+                            raise DeliveryError("NAOME did not acknowledge the measurement artifact.")
+                        document["fields"]["artifact"]["descriptor"] = descriptor
+                        document["inputs"].append({"role": "payload", "target": descriptor})
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                    record = self.call(lab["path"], "put", executable=lab["nao"], input_text=encode(document),
+                                       timeout=min(1.5, remaining))
+                    if not isinstance(record, str) or not ID.fullmatch(record):
+                        raise DeliveryError("NAOME did not acknowledge the local record.")
+                except UnsupportedArchiveLayout as error:
+                    result["local_retry"] = str(error)
+                    break
+                except DeliveryError as error:
+                    result["local_retry"] = str(error)
+                    continue
+                with db:
+                    document["fields"].pop("captured_at")
+                    db.execute("UPDATE entry SET record=?, document=? WHERE session=? AND offset=? AND record IS NULL",
+                               (record, encode(document) if payload else row["document"], session, position))
+                    if payload:
+                        db.execute("DELETE FROM measurement_payload WHERE session=? AND offset=?", (session, position))
+            if offset is not None:
+                saved = db.execute("SELECT record,document FROM entry WHERE session=? AND offset=?", (session, offset)).fetchone()
+                result.update(local_record=saved["record"], document=json.loads(saved["document"]))
         return result
-
-    def archive_rows(self, lab, rows, budget):
-        deadline = time.monotonic() + budget
-        retry = {}
-        if rows:
-            try:
-                self.require_lab(lab["path"])
-            except DeliveryError as error:
-                return {"local_retry": str(error)}
-        for row in rows:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                record = self.call(lab["path"], "put", "/dev/stdin", executable=lab["nao"],
-                                   input_text=encode(self.document(row)), timeout=min(1.5, remaining))
-                if not isinstance(record, str) or not ID.fullmatch(record):
-                    raise DeliveryError("NAOME did not acknowledge the local record.")
-            except UnsupportedArchiveLayout as error:
-                return {"local_retry": str(error)}
-            except DeliveryError as error:
-                retry = {"local_retry": str(error)}
-                continue
-            with self.open() as db:
-                db.execute("UPDATE entry SET record=? WHERE session=? AND offset=?",
-                           (record, row["session"], row["offset"]))
-        return retry
 
     @staticmethod
     def pending_destinations(db, binding):
