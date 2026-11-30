@@ -8,14 +8,16 @@ import shutil
 import sqlite3
 import subprocess
 import time
-from contextlib import contextmanager
+import tempfile
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from claim_review import assess, initial_readings, review, review_correction
 from evidence import ID, KINDS, SUPPORT_ROLES, TARGET_KINDS, reading_value, record_details
 from routing import configured_labs, named_lab
 
-SUPPORT = Path.home() / "Library/Application Support/NAOME Codex"
+SUPPORT = (Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local") / "NAOME Codex"
+           if os.name == "nt" else Path.home() / "Library/Application Support/NAOME Codex")
 PROTOCOL_VERSION = json.loads(Path(__file__).with_name("protocol-release.json").read_text())["protocol_version"]
 
 
@@ -53,7 +55,7 @@ def wrong_cli(executable):
 def git_common_dir(directory):
     result = subprocess.run(
         ["git", "-C", str(directory), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-        capture_output=True, text=True, timeout=1,
+        capture_output=True, encoding="utf-8", timeout=1,
     )
     return Path(result.stdout.strip()).resolve() if result.returncode == 0 else None
 
@@ -81,7 +83,7 @@ class Bridge:
         configured = self.config.get("nao")
         if configured is None:
             executable = shutil.which("nao")
-            self.nao = Path(executable).resolve() if executable else Path.home() / ".cargo/bin/nao"
+            self.nao = Path(executable).resolve() if executable else Path.home() / ".cargo/bin" / ("nao.exe" if os.name == "nt" else "nao")
         else:
             self.nao = Path(configured)
             if not self.nao.is_absolute():
@@ -196,9 +198,18 @@ class Bridge:
     def call(self, lab, *args, executable=None, input_text=None, timeout=2):
         executable = executable or self.nao
         try:
-            result = subprocess.run(
-                archive_command(executable, lab, *args), input=input_text, capture_output=True, encoding="utf-8", timeout=timeout,
-            )
+            with ExitStack() as cleanup:
+                if input_text is not None:
+                    if os.name == "nt":
+                        directory = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="naome-input-"))
+                        document = Path(directory) / "input.json"
+                        document.write_bytes(input_text.encode("utf-8"))
+                        args = (*args, str(document))
+                        input_text = None
+                    else:
+                        args = (*args, "/dev/stdin")
+                result = subprocess.run(archive_command(executable, lab, *args), input=input_text,
+                                        capture_output=True, encoding="utf-8", timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as error:
             raise DeliveryError(f"The standalone NAOME Protocol CLI at {executable} is unavailable or timed out.") from error
         if result.returncode:
@@ -586,7 +597,7 @@ class Bridge:
             if remaining <= 0:
                 break
             try:
-                record = self.call(lab["path"], "put", "/dev/stdin", executable=lab["nao"],
+                record = self.call(lab["path"], "put", executable=lab["nao"],
                                    input_text=encode(self.document(row)), timeout=min(1.5, remaining))
                 if not isinstance(record, str) or not ID.fullmatch(record):
                     raise DeliveryError("NAOME did not acknowledge the local record.")

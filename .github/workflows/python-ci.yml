@@ -45,13 +45,19 @@ jobs:
         run: node tests/research_card.mjs
 
   integration:
-    name: Python integration (macOS ARM64, ${{ matrix.python }})
-    runs-on: macos-15
+    name: Python integration (${{ matrix.platform }}, ${{ matrix.python }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         python: ['3.9', '3.15']
+        platform: ['macOS ARM64', 'Windows x64']
+        include:
+          - platform: macOS ARM64
+            runner: macos-15
+          - platform: Windows x64
+            runner: windows-2022
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,7 +65,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
-      - name: Install the pinned NAOME Protocol release
+      - name: Install the pinned NAOME Protocol release for macOS
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           release=plugin/protocol-release.json
@@ -73,8 +80,25 @@ jobs:
           printf '%s  %s\n' "$sha256" "$directory/$asset" | shasum -a 256 -c
           tar -xzf "$directory/$asset" -C "$directory" ./nao
           printf 'NAO_TEST_BINARY=%s\n' "$directory/nao" >> "$GITHUB_ENV"
-      - name: Run integration tests
+      - name: Install the pinned NAOME Protocol release for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
+          $release = Get-Content plugin/protocol-release.json -Raw | ConvertFrom-Json
+          $tag = "v$($release.protocol_version)"
+          $asset = "nao-$tag-x86_64-pc-windows-msvc.zip"
+          $zip = Join-Path $env:RUNNER_TEMP $asset
+          Invoke-WebRequest "https://github.com/naome-core/naome-protocol/releases/download/$tag/$asset" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $release.windows_x64_sha256) {
+            throw "Protocol release checksum mismatch."
+          }
+          $directory = Join-Path $env:RUNNER_TEMP 'NAOME Protocol'
+          Expand-Archive $zip $directory
+          "NAO_TEST_BINARY=$directory\nao.exe" >> $env:GITHUB_ENV
+      - name: Run integration tests
+        shell: bash
+        run: |
+          python tests/plugin_launch.py
           python tests/integration.py
           python tests/research_graph.py
           python tests/measurement_review.py

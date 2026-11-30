@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from integration import ENTRY, NAO, RELEASE, cli, initialize
+from integration import ENTRY, NAO, RELEASE, cli, initialize, instrument_cli
 
 
 def main():
@@ -43,11 +43,8 @@ def main():
         config = root / "config.json"
         launches = root / "launches"
         revoke = root / "revoke"
-        wrapper = root / "native.py"
-        wrapper.write_text(
-            f"#!{sys.executable}\n"
+        wrapper = instrument_cli(root / "native.py",
             "import json, os, sys\nfrom pathlib import Path\n"
-            f"binary = {str(NAO)!r}\n"
             "if sys.argv[-1:] == ['search-session']:\n"
             "    assert Path.cwd() == Path(sys.argv[sys.argv.index('--db') + 1]).parent\n"
             f"    with Path({str(launches)!r}).open('a') as log: log.write(str(os.getpid()) + '\\n')\n"
@@ -57,18 +54,12 @@ def main():
             f"        setting = Path({str(revoke)!r}).read_text()\n"
             "        data['projects']['calibration']['labs']['B'].pop(setting)\n"
             "        config.write_text(json.dumps(data))\n"
-            "os.execv(binary, [binary, *sys.argv[1:]])\n"
         )
-        wrapper.chmod(0o700)
-        old_cli = root / "old-native.py"
-        old_cli.write_text(
-            f"#!{sys.executable}\n"
+        old_cli = instrument_cli(root / "old-native.py",
             "import os, sys\n"
             "if 'search-session' in sys.argv:\n"
             "    sys.exit(\"error: unrecognized subcommand 'search-session'\")\n"
-            f"os.execv({str(NAO)!r}, [{str(NAO)!r}, *sys.argv[1:]])\n"
         )
-        old_cli.chmod(0o700)
         settings = {"nao": str(wrapper), "projects": {"calibration": {"workspace": str(workspace),
                     "default_lab": "A", "labs": {"A": {"directory": str(lab_a), "search_head": head_a},
                                                    "B": {"directory": str(lab_b)}}}}}
@@ -80,7 +71,7 @@ def main():
         env = dict(os.environ, NAOME_CODEX_CONFIG=str(config), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
 
         def bind(turn, prompt):
-            response = subprocess.check_output([sys.executable, ENTRY, "hook"], text=True, env=env,
+            response = subprocess.check_output([sys.executable, ENTRY, "hook"], encoding="utf-8", env=env,
                 input=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "search-fixture",
                                   "turn_id": turn, "prompt": prompt, "cwd": str(workspace)}))
             token = re.search(r"binding_token ([A-Za-z0-9_-]+)", response)
@@ -89,13 +80,14 @@ def main():
 
         launch_dir = root / "plugin-cache"
         launch_dir.mkdir()
-        with subprocess.Popen([sys.executable, ENTRY, "mcp"], text=True, env=env, cwd=launch_dir,
+        with subprocess.Popen([sys.executable, ENTRY, "mcp"], encoding="utf-8", env=env, cwd=launch_dir,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as server:
             server.stdin.write('{"jsonrpc":"2.0","id":0,"method":"initialize"}\n')
             server.stdin.flush()
             assert "tools" in json.loads(server.stdout.readline())["result"]["capabilities"]
             # Reinstalling the plugin can remove a live server's original working directory.
-            launch_dir.rmdir()
+            if os.name != "nt":  # Windows itself pins the cwd of a running process.
+                launch_dir.rmdir()
             def call(token, query, **extra):
                 server.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
                     "name": "search_research", "arguments": {"binding_token": token, "query": query, **extra},

@@ -3,8 +3,11 @@
   "mcpServers": {
     "naome": {
       "type": "stdio",
-      "command": "./entry.py",
+      "command": "python3",
       "args": [
+        "-X",
+        "utf8",
+        "entry.py",
         "mcp"
       ],
       "cwd": "${PLUGIN_ROOT}"

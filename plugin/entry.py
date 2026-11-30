@@ -411,6 +411,7 @@ def mcp(search):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     os.umask(0o077)
     if len(sys.argv) != 2 or sys.argv[1] not in {"mcp", "hook"}:
         sys.exit("Usage: entry.py [mcp|hook]")

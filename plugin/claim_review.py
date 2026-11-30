@@ -266,7 +266,7 @@ def assess(bridge, binding, claim, *, replay_existing=False):
         return result
 
     def put(kind, subject, scope, fields, inputs):
-        return call("put", "/dev/stdin", input_text=json.dumps(dict(
+        return call("put", input_text=json.dumps(dict(
             kind=kind, subject=subject, scope=scope, fields=fields, inputs=inputs)))
 
     policy = put("policy", "Codex recorded arithmetic only", "research-policy", {"keys": {}}, [])
@@ -282,7 +282,7 @@ def assess(bridge, binding, claim, *, replay_existing=False):
         roots = [argument, policy, *previous]
         horizon = call("snapshot", "Codex recorded arithmetic", *(part for rid in roots for part in ("--root", rid)))
         query = {"target": claim, "arguments": [argument], "policy": policy, "budget": 1024, "previous_receipts": previous}
-        output = call("assess", horizon, "/dev/stdin", input_text=json.dumps(query))
+        output = call("assess", horizon, input_text=json.dumps(query))
         receipt = output["id"]
         if not ID.fullmatch(receipt) or not call("replay", receipt, "--require-match")["matches"]:
             raise ValueError("The native assessment could not be replayed.")

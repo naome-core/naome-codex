@@ -4,6 +4,7 @@ import gzip
 import json
 import os
 import sqlite3
+from contextlib import closing
 import tempfile
 from pathlib import Path
 
@@ -23,7 +24,7 @@ def main():
             "workspace": str(workspace), "default_lab": "alpha", "labs": {},
         }}}
         labs = settings["projects"]["fixture"]["labs"]
-        with sqlite3.connect(journal) as db:
+        with closing(sqlite3.connect(journal)) as db, db:
             db.executescript("""
                 CREATE TABLE binding (
                     session TEXT PRIMARY KEY, project TEXT NOT NULL, job TEXT,
@@ -98,7 +99,7 @@ def main():
         for name in fixtures:
             original = gzip.decompress((FIXTURES / f"legacy-{name}.sqlite.gz").read_bytes())
             assert (root / name / "archive.sqlite").read_bytes() == original
-        with sqlite3.connect(journal) as db:
+        with closing(sqlite3.connect(journal)) as db, db:
             pending = db.execute("SELECT b.lab,e.job FROM entry e JOIN binding b USING(session) WHERE e.record IS NULL")
             assert pending.fetchall() == [(str(root / "beta"), fixtures["beta"]["job"])]
         print("PASS: legacy archive bytes, receipts and pending destinations survive the switch to a new archive.")

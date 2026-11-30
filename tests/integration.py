@@ -5,17 +5,30 @@ import os
 import re
 import subprocess
 import sys
+import shutil
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "plugin" / "entry.py"
-NAO = Path(os.environ.get("NAO_TEST_BINARY", str(Path.home() / ".cargo/bin/nao")))
+NAO = Path(os.environ.get("NAO_TEST_BINARY", shutil.which("nao") or str(Path.home() / ".cargo/bin" / ("nao.exe" if os.name == "nt" else "nao"))))
 RELEASE = json.loads((ROOT / "plugin" / "protocol-release.json").read_text(encoding="utf-8"))
 
 
+def instrument_cli(script, code):
+    """Intercept selected calls in a fixture, forwarding the rest to the real release."""
+    script.write_text(f"#!{sys.executable}\n" + code + "\nimport subprocess\n"
+                      + f"sys.exit(subprocess.call([{str(NAO)!r}, *sys.argv[1:]]))\n", encoding="utf-8")
+    if os.name == "nt":
+        launcher = script.with_suffix(".cmd")
+        launcher.write_text(f'@"{sys.executable}" "%~dp0{script.name}" %*\n', encoding="utf-8")
+        return launcher
+    script.chmod(0o700)
+    return script
+
+
 def cli(lab, *args):
-    raw = subprocess.check_output([NAO, "--db", lab / "archive.sqlite", *args], text=True)
+    raw = subprocess.check_output([NAO, "--db", lab / "archive.sqlite", *args], encoding="utf-8")
     return json.loads(raw) if raw.strip() else None
 
 
@@ -26,7 +39,7 @@ def initialize(lab):
 
 def invoke(env, mode, payload):
     raw = subprocess.check_output([sys.executable, ENTRY, mode], input=json.dumps(payload) + "\n",
-                                  text=True, env=env, timeout=35)
+                                  encoding="utf-8", env=env, timeout=35)
     return json.loads(raw)
 
 
@@ -52,7 +65,7 @@ def prompt(env, workspace, session, turn):
 
 def main():
     expected_version = f"nao {RELEASE['protocol_version']}"
-    installed_version = subprocess.check_output([NAO, "--version"], text=True).strip()
+    installed_version = subprocess.check_output([NAO, "--version"], encoding="utf-8").strip()
     assert installed_version == expected_version, f"Expected {expected_version}, found {installed_version}"
     with tempfile.TemporaryDirectory(prefix="naome-codex-integration-") as scratch:
         temp = Path(scratch)
@@ -79,12 +92,12 @@ def main():
             payload = {"hook_event_name": event, "cwd": str(workspace),
                        "session_id": session, "turn_id": "turn-one", **extra}
             return json.loads(subprocess.check_output(
-                [sys.executable, ENTRY, "hook"], input=json.dumps(payload), text=True, env=env,
+                [sys.executable, ENTRY, "hook"], input=json.dumps(payload), encoding="utf-8", env=env,
             ))
 
         def mcp(messages):
             wire = "".join(json.dumps({"jsonrpc": "2.0", **item}) + "\n" for item in messages)
-            output = subprocess.check_output([sys.executable, ENTRY, "mcp"], input=wire, text=True, env=env)
+            output = subprocess.check_output([sys.executable, ENTRY, "mcp"], input=wire, encoding="utf-8", env=env)
             return [json.loads(line) for line in output.splitlines()]
 
         def call_tool(name, token, **kwargs):

@@ -1,6 +1,13 @@
 # NAOME Codex
 
-NAOME Codex creates research projects and records, searches, and displays evidence in local NAOME Protocol archives. It uses Python 3.9 or later on macOS and the standalone [`nao` v0.1.10 CLI](https://github.com/naome-core/naome-protocol/releases/tag/v0.1.10).
+NAOME Codex creates research projects and records, searches, and displays evidence in local NAOME Protocol archives. It uses Python 3.9 or later on macOS (Apple silicon) or Windows x64 and the standalone [`nao` v0.1.10 CLI](https://github.com/naome-core/naome-protocol/releases/tag/v0.1.10).
+
+## Windows setup
+
+1. Install Git for Windows and Python 3.9 or later. The plugin launches `python3` from PATH. In PowerShell, verify that `python3 --version` starts the interpreter. The Python Install Manager provides this command through its app execution aliases. Restart Codex after changing PATH or aliases.
+2. Download the **Windows x86-64 MSVC** ZIP and its SHA-256 file from the [Protocol v0.1.10 release](https://github.com/naome-core/naome-protocol/releases/tag/v0.1.10). Verify the ZIP with `Get-FileHash`, extract it, and put the directory containing `nao.exe` on PATH or set its absolute path as `nao` in the configuration.
+3. Add this checkout as a marketplace, install the plugin and approve the hooks as described below. In PowerShell use a Windows path, for example `codex plugin marketplace add "C:\Research\naome-codex"`.
+4. Ask Naome to create a project or enroll an existing workspace. Windows stores configuration, the journal and managed archives under `%LOCALAPPDATA%\NAOME Codex`. To enroll manually, create `config.json` there using absolute paths such as `C:/Research/work` and `C:/Research/lab`. Managed workspaces default to `NAOME Projects` under the user's Documents directory.
 
 ## Create a project
 
@@ -122,9 +129,10 @@ For paired positions, a claim with `assertion: {"difference_above": 10, "unit": 
 
 ## Verify
 
-The plugin and CI use the same [Protocol release pin and macOS arm64 archive checksum](plugin/protocol-release.json). Set `NAO_TEST_BINARY` to the verified executable or install it at `~/.cargo/bin/nao`.
+The plugin and CI use the same [Protocol release pin and platform archive checksums](plugin/protocol-release.json). Set `NAO_TEST_BINARY` to the verified executable or install it at `~/.cargo/bin/nao`.
 
 ```sh
+python3 tests/plugin_launch.py
 python3 tests/integration.py
 python3 tests/research_graph.py
 python3 tests/measurement_review.py

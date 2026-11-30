@@ -6,7 +6,8 @@
           {
             "type": "command",
             "command": "/usr/bin/python3 \"$PLUGIN_ROOT/entry.py\" hook",
-            "timeout": 12
+            "timeout": 12,
+            "commandWindows": "python3 -I -X utf8 -c \"import os,runpy,sys; sys.path.insert(0,os.environ['PLUGIN_ROOT']); runpy.run_module('entry',run_name='__main__')\" hook"
           }
         ]
       }
@@ -17,7 +18,8 @@
           {
             "type": "command",
             "command": "/usr/bin/python3 \"$PLUGIN_ROOT/entry.py\" hook",
-            "timeout": 8
+            "timeout": 8,
+            "commandWindows": "python3 -I -X utf8 -c \"import os,runpy,sys; sys.path.insert(0,os.environ['PLUGIN_ROOT']); runpy.run_module('entry',run_name='__main__')\" hook"
           }
         ]
       }
@@ -28,7 +30,8 @@
           {
             "type": "command",
             "command": "/usr/bin/python3 \"$PLUGIN_ROOT/entry.py\" hook",
-            "timeout": 12
+            "timeout": 12,
+            "commandWindows": "python3 -I -X utf8 -c \"import os,runpy,sys; sys.path.insert(0,os.environ['PLUGIN_ROOT']); runpy.run_module('entry',run_name='__main__')\" hook"
           }
         ]
       }
@@ -39,7 +42,8 @@
           {
             "type": "command",
             "command": "/usr/bin/python3 \"$PLUGIN_ROOT/entry.py\" hook",
-            "timeout": 2
+            "timeout": 2,
+            "commandWindows": "python3 -I -X utf8 -c \"import os,runpy,sys; sys.path.insert(0,os.environ['PLUGIN_ROOT']); runpy.run_module('entry',run_name='__main__')\" hook"
           }
         ]
       }

@@ -2,10 +2,11 @@
 
 import json
 import os
-import select
 import signal
 import subprocess
 import time
+from concurrent.futures import Future, TimeoutError as ResponseTimeout
+from threading import Thread
 from pathlib import Path
 
 from bridge import Bridge, DeliveryError, ID, UnsupportedArchiveLayout, archive_command, encode, wrong_cli
@@ -31,6 +32,31 @@ def missing_search_session(executable, directory):
     return probe.returncode != 0 and any(
         message in probe.stderr for message in (b"unrecognized subcommand 'search-session'", b"unexpected argument '--db'")
     )
+
+
+def exchange(process, request, deadline):
+    # Windows select() accepts sockets only. Bound both pipe writes and reads on every platform.
+    result = Future()
+
+    def communicate():
+        try:
+            if process.stdin.write(request) != len(request):
+                raise OSError("Incomplete native search request.")
+            raw = bytearray()
+            while not raw.endswith(b"\n"):
+                chunk = os.read(process.stdout.fileno(), min(8192, RESPONSE_LIMIT + 1 - len(raw)))
+                if not chunk or len(raw) + len(chunk) > RESPONSE_LIMIT:
+                    raise ValueError("Invalid native search response length.")
+                raw.extend(chunk)
+            result.set_result(raw)
+        except (ValueError, OSError) as error:
+            result.set_exception(error)
+
+    Thread(target=communicate, daemon=True).start()
+    try:
+        return result.result(timeout=max(0, deadline - time.monotonic()))
+    except ResponseTimeout as error:
+        raise TimeoutError from error
 
 
 class SearchSession:
@@ -59,8 +85,18 @@ class SearchSession:
             process.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+                if os.name == "nt":
+                    # The optional model worker is a descendant of the native search process.
+                    taskkill = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
+                    try:
+                        subprocess.run([taskkill, "/PID", str(process.pid), "/T", "/F"], timeout=3,
+                                       capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                else:
+                    os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
                 pass
             process.wait()
         finally:
@@ -82,7 +118,7 @@ class SearchSession:
                 archive_command(executable, binding["lab"], "search-session"),
                 cwd=binding["lab"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                bufsize=0, start_new_session=True, env=env,
+                bufsize=0, start_new_session=os.name != "nt", env=env,
             )
         except OSError as error:
             raise DeliveryError("The local NAOME search executable is unavailable.") from error
@@ -95,18 +131,7 @@ class SearchSession:
         try:
             if time.monotonic() >= deadline:
                 raise TimeoutError
-            if self.process.stdin.write(request) != len(request):
-                raise OSError("Incomplete native search request.")
-            raw = bytearray()
-            while not raw.endswith(b"\n"):
-                remaining = max(0, deadline - time.monotonic())
-                if not select.select([self.process.stdout], [], [], remaining)[0]:
-                    raise TimeoutError
-                chunk = os.read(self.process.stdout.fileno(), min(8192, RESPONSE_LIMIT + 1 - len(raw)))
-                if not chunk or len(raw) + len(chunk) > RESPONSE_LIMIT:
-                    raise ValueError("Invalid native search response length.")
-                raw.extend(chunk)
-            response = json.loads(raw)
+            response = json.loads(exchange(self.process, request, deadline))
             if not isinstance(response, dict):
                 raise ValueError("Invalid native search response.")
             if response.get("error") == "unsupported archive layout":
