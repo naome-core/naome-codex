@@ -107,3 +107,13 @@ jobs:
           python tests/turn_routing.py
           python tests/project_setup.py
           python tests/legacy_archives.py
+      - name: Verify Windows marketplace installation with Codex
+        if: runner.os == 'Windows' && matrix.python == '3.15'
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:RUNNER_TEMP 'codex-host'
+          npm install --prefix $prefix --no-save --no-audit --no-fund @openai/codex@0.172.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $executables = @(Get-ChildItem "$prefix/node_modules/@openai/codex-win32-x64" -Recurse -Filter codex.exe)
+          if ($executables.Count -ne 1) { throw "Expected one native Codex executable." }
+          python tests/codex_host.py $executables[0].FullName
