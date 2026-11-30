@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "plugin" / "entry.py"
 NAO = Path(os.environ.get("NAO_TEST_BINARY", str(Path.home() / ".cargo/bin/nao")))
+RELEASE = json.loads((ROOT / "plugin" / "protocol-release.json").read_text(encoding="utf-8"))
 
 
 def cli(lab, *args):
@@ -50,8 +51,7 @@ def prompt(env, workspace, session, turn):
 
 
 def main():
-    release = json.loads(Path(__file__).with_name("naome-release.json").read_text(encoding="utf-8"))
-    expected_version = f"nao {release['protocol_version']}"
+    expected_version = f"nao {RELEASE['protocol_version']}"
     installed_version = subprocess.check_output([NAO, "--version"], text=True).strip()
     assert installed_version == expected_version, f"Expected {expected_version}, found {installed_version}"
     with tempfile.TemporaryDirectory(prefix="naome-codex-integration-") as scratch:
@@ -59,7 +59,7 @@ def main():
         lab = temp / "lab"
         initialize(lab)
         installed_protocol = cli(lab, "capabilities")["version"]
-        assert installed_protocol == release["protocol_version"], installed_protocol
+        assert installed_protocol == RELEASE["protocol_version"], installed_protocol
         work = temp / "work"
         work.mkdir()
         subprocess.run(["git", "init", "-q", str(work)], check=True)
@@ -111,14 +111,9 @@ def main():
             ("clinical-edit", "Alphabetize the clinical trial citations without changing their content."),
         ):
             context = hook("UserPromptSubmit", work, session, prompt=prompt)["hookSpecificOutput"]["additionalContext"]
-            assert "For substantive R&D in this enrolled workspace, apply the naome-lab-research skill." in context
-            assert "use capture_research for separate question and method entries" in context
-            assert "Follow the user and workspace instructions for permission to record evidence." in context
-            assert "Research is stored in the local lab archive." in context
-            assert "If recording is restricted or an approval is denied, continue the allowed work" in context
-            assert "For routine edits, maintenance and status checks, rely on automatic hook capture" in context
-            assert "Use lookup_research for reads during analysis" in context
-            assert "use the displayed research card as the answer" in context
+            assert "follow naome-lab-research" in context and "authorized R&D" in context
+            assert "Honor workspace recording permissions" in context and "without retrying" in context
+            assert "Routine work uses automatic hooks" in context and "lookup_research" in context
             assert re.search(r"binding_token [A-Za-z0-9_-]+", context)
 
         uri = "ui://naome/research-card-v3.html"
@@ -134,19 +129,21 @@ def main():
                          {"id": 8, "method": "resources/read", "params": {"uri": previous_uri}}])
         assert responses[0]["result"]["protocolVersion"] == "2025-11-25"
         assert "resources" in responses[0]["result"]["capabilities"]
+        manifest = json.loads((ROOT / "plugin" / "plugin.json").read_text())
+        assert responses[0]["result"]["serverInfo"]["version"] == manifest["version"]
         descriptors = {item["name"]: item for item in responses[1]["result"]["tools"]}
         assert descriptors.keys() == {
             "create_project", "research_status", "select_lab", "list_recent_research", "search_research",
-            "lookup_research", "record_research", "capture_research", "retry_research_delivery",
+            "lookup_research", "inspect_research", "assess_research", "capture_research", "retry_research_delivery",
         }
         assert descriptors["search_research"]["annotations"]["readOnlyHint"] is True
         assert descriptors["list_recent_research"]["annotations"]["readOnlyHint"] is True
-        assert descriptors["record_research"]["annotations"]["readOnlyHint"] is False
-        assert descriptors["capture_research"]["annotations"] == descriptors["record_research"]["annotations"]
+        assert descriptors["capture_research"]["annotations"]["readOnlyHint"] is False
+        assert "record_research" not in descriptors
         assert descriptors["lookup_research"]["annotations"] == descriptors["search_research"]["annotations"]
-        assert descriptors["record_research"]["inputSchema"]["properties"]["delivery"]["enum"] == ["local"]
+        assert descriptors["capture_research"]["inputSchema"]["properties"]["delivery"]["enum"] == ["local"]
         card_tools = {name: item["_meta"] for name, item in descriptors.items() if "_meta" in item}
-        assert card_tools.keys() == {"record_research", "list_recent_research", "search_research"}
+        assert card_tools.keys() == {"capture_research", "list_recent_research", "search_research"}
         assert all(meta == {"ui": {"resourceUri": uri}, "openai/ui": {"preferredModelDisplayMode": "inline"}}
                    for meta in card_tools.values())
         mime = "text/html;profile=mcp-app"
@@ -241,7 +238,8 @@ def main():
         assert recent_result["structuredContent"] == recent
         assert recent_result["_meta"] == {"naome/research-details": {
             record: {"summary": summary.strip(), "sources": sources, "linked_records": [origin]},
-            origin: {"summary": "The archive is available locally.", "sources": [], "linked_records": []},
+            origin: {"summary": "The archive is available locally.", "sources": [], "linked_records": [],
+                     "review": {"state": "no_known_correction", "basis": "journal", "notices": [], "limited_coverage": False}},
         }}
         assert (recent["project"], recent["lab"], recent["source"]) == (
             "repo-research", "default", "codex_archive_receipts")
@@ -341,10 +339,20 @@ def main():
         linked, nested = temp / "linked-worktree", work / "nested-repo"
         git("worktree", "add", "--detach", str(linked))
         git("init", "-q", str(nested))
-        token_for(work, "reader-session", "worktree-hook")
+        hook_token = token_for(work, "reader-session", "worktree-hook")
         event = {"turn_id": "worktree-hook", "tool_name": "Bash", "tool_use_id": "linked",
                  "tool_input": {}, "tool_response": {"exit_code": 0}}
-        assert "in the local archive" in json.dumps(hook("PostToolUse", linked, "reader-session", **event))
+        assert hook("PostToolUse", linked, "reader-session", **event) == {}
+        quiet = call_tool("inspect_research", hook_token, tool_call_id="linked")
+        quiet_record = json.loads(quiet["content"][0]["text"])
+        assert quiet_record["fields"]["tool_call_id"] == "linked"
+        assert call_tool("inspect_research", other_token, tool_call_id="linked")["isError"]
+        failed = hook("PostToolUse", linked, "reader-session", **{**event, "tool_use_id": "failure",
+                                                                   "tool_response": {"exit_code": 1}})
+        assert "NAOME observation 1:" in json.dumps(failed)
+        unknown = hook("PostToolUse", linked, "reader-session", **{**event, "tool_use_id": "unknown",
+                                                                    "tool_response": {}})
+        assert "NAOME observation 1:" in json.dumps(unknown)
         assert hook("PostToolUse", nested, "reader-session", **{**event, "tool_use_id": "nested"}) == {}
         assert hook("PostToolUse", desk, "reader-session", **{**event, "tool_use_id": "other"}) == {}
 

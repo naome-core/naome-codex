@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from integration import ENTRY, NAO, cli, initialize
+from integration import ENTRY, NAO, RELEASE, cli, initialize
 
 
 def main():
@@ -120,7 +120,7 @@ def main():
                 outdated = call(token, approved)
                 message = outdated["content"][0]["text"]
                 assert outdated["isError"] and all(part in message for part in (
-                    str(old_cli), "standalone NAOME Protocol CLI", "v0.1.6",
+                    str(old_cli), "standalone NAOME Protocol CLI", f"v{RELEASE['protocol_version']}",
                 )), message
                 settings["nao"] = str(wrapper)
                 configure()
@@ -136,6 +136,13 @@ def main():
                 assert result(token, newer)["hits"] == []
                 assert call(token, foreign, scope="another-project")["isError"]
                 lab_a_settings = settings["projects"]["calibration"]["labs"]["A"]
+                worker = launches.read_text()
+                lab_a_settings["search_head"] = newer_head
+                configure()
+                assert result(token, newer)["hits"][0]["record_id"] == newer
+                lab_a_settings["search_head"] = head_a
+                configure()
+                assert result(token, newer)["hits"] == [] and launches.read_text() == worker
                 lab_a_settings["search_scope"] = "another-project"
                 configure()
                 scoped = result(token, foreign)

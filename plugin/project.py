@@ -37,16 +37,22 @@ def create_project(bridge, arguments):
             if name in bridge.projects or name in bridge.project_scopes:
                 raise ValueError(f"The project name or archive scope {name} is already registered.")
             project = initialize_project(bridge, name)
+            lab = project["lab"]
             created = True
         else:
             # Earlier managed projects stored their mode instead of a managed flag.
             if project.get("managed") is not True and project.get("mode") not in {"local", "network"}:
                 raise ValueError(f"Project {name} already exists with a different setup.")
+            labs, default = bridge.project_labs(project.get("archive_scope", name))
+            if default is None:
+                raise ValueError(f"Set default_lab to select the archive for managed project {name}.")
+            lab = labs[default]["path"]
             created = False
         if not Path(project["workspace"]).is_dir():
             raise DeliveryError(f"The registered workspace for {name} is unavailable.")
-        lab = project["lab"]
         bridge.require_lab(lab)
+        if not created:
+            bridge.call(lab, "status", executable=labs[default]["nao"])
         return {"project": name, "created": created, "workspace": project["workspace"],
                 "lab": {"directory": lab, "archive": str(archive_file(lab))}}
 

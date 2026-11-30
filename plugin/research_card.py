@@ -43,7 +43,7 @@ def read_resource(uri):
     }}]}
 
 
-def card_data(receipt, category, title, fields, references):
+def card_data(receipt, category, title, fields, details):
     record_id = receipt["local_record"]
     if not isinstance(record_id, str) or not ID.fullmatch(record_id):
         return {}
@@ -52,7 +52,7 @@ def card_data(receipt, category, title, fields, references):
         "structuredContent": {"record_id": record_id, "title": title, "category": category,
                               "project": receipt["project"], "lab": receipt["lab"], "summary": summary_preview(summary)},
         "_meta": {DETAILS_KEY: {"record_id": record_id, "summary": summary, "sources": fields["sources"],
-                               "linked_records": references}},
+                               **details}},
     }
 
 
@@ -63,6 +63,9 @@ def recent_card_data(receipts):
         record = receipt.copy()
         summary = record.pop("summary")
         detail = {"sources": record.pop("sources"), "linked_records": record.pop("linked_records")}
+        for key in ("inputs", "measurement", "coverage", "review"):
+            if key in record:
+                detail[key] = record.pop(key)
         if isinstance(summary, str) and summary.strip():
             record["preview"] = summary_preview(summary)
             detail["summary"] = summary

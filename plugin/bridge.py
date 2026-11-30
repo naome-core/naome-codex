@@ -3,33 +3,30 @@
 import hashlib
 import json
 import os
-import re
 import secrets
 import shutil
 import sqlite3
 import subprocess
-import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from claim_review import assess, initial_readings, review, review_correction
+from evidence import ID, KINDS, SUPPORT_ROLES, TARGET_KINDS, reading_value, record_details
 from routing import configured_labs, named_lab
 
 SUPPORT = Path.home() / "Library/Application Support/NAOME Codex"
-ID = re.compile(r"1:[012]:[0-9a-f]{64}\Z")
-KINDS = {
-    "question": "question",
-    "hypothesis": "claim",
-    "method": "plan",
-    "observation": "occurrence",
-    "result": "derivation",
-    "limitation": "occurrence",
-    "correction": "occurrence",
-}
+PROTOCOL_VERSION = json.loads(Path(__file__).with_name("protocol-release.json").read_text())["protocol_version"]
 
 
 class DeliveryError(Exception):
     pass
+
+
+class UnsupportedArchiveLayout(DeliveryError):
+    def __init__(self):
+        super().__init__("Unsupported archive layout. Keep this archive with its matching CLI. "
+                         f"For nao v{PROTOCOL_VERSION}, initialize archive.sqlite in a new lab directory.")
 
 
 def encode(value):
@@ -50,7 +47,7 @@ def archive_command(executable, lab, *args):
 
 def wrong_cli(executable):
     return (f"The executable at {executable} does not provide the standalone NAOME Protocol CLI. "
-            "Install nao v0.1.6 or set nao to a compatible standalone executable in the Naome Codex config.")
+            f"Install nao v{PROTOCOL_VERSION} or set nao to a compatible standalone executable in the Naome Codex config.")
 
 
 def git_common_dir(directory):
@@ -67,6 +64,7 @@ class Bridge:
         self.config_bytes = self.config_path.read_bytes() if self.config_path.is_file() else None
         self.config = json.loads(self.config_bytes) if self.config_bytes is not None else {}
         self.state = Path(os.environ.get("NAOME_CODEX_STATE", str(SUPPORT / "journal.sqlite")))
+        self.review_snapshots = {}
         self.projects = {}
         self.project_names = {}
         self.project_scopes = {}
@@ -127,6 +125,12 @@ class Bridge:
                         captured_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                         PRIMARY KEY(session, offset), UNIQUE(session, event)
                     );
+                    CREATE INDEX IF NOT EXISTS entry_record ON entry(record) WHERE record IS NOT NULL;
+                    CREATE INDEX IF NOT EXISTS entry_tool_call ON entry(session,json_extract(document,'$.fields.tool_call_id'))
+                        WHERE event GLOB 'tool:*' AND record IS NOT NULL;
+                    CREATE INDEX IF NOT EXISTS entry_turn_research ON entry(
+                        session, json_extract(document,'$.fields.codex_turn'), json_extract(document,'$.kind'), offset
+                    ) WHERE event GLOB 'research:*';
                     CREATE TABLE IF NOT EXISTS conversation (
                         session TEXT PRIMARY KEY, project TEXT NOT NULL, default_lab TEXT, active_turn TEXT
                     );
@@ -135,20 +139,73 @@ class Bridge:
                         token TEXT UNIQUE, issue TEXT, PRIMARY KEY(session, turn)
                     );
                 """)
+                db.executescript("""
+                    CREATE TABLE IF NOT EXISTS journal_link (
+                        owner TEXT, role TEXT, target TEXT, qualifier TEXT,
+                        PRIMARY KEY(owner,role,target,qualifier)
+                    ) WITHOUT ROWID;
+                    CREATE INDEX IF NOT EXISTS link_incoming ON journal_link(target,role,owner);
+                    CREATE TRIGGER IF NOT EXISTS index_confirmed_inputs AFTER UPDATE OF record ON entry
+                    WHEN NEW.record IS NOT NULL BEGIN
+                        INSERT OR IGNORE INTO journal_link
+                        SELECT NEW.record, json_extract(i.value,'$.role'), json_extract(i.value,'$.target'), coalesce(json_extract(i.value,'$.qualifier'),'')
+                        FROM json_each(NEW.document,'$.inputs') i;
+                    END;
+                    CREATE TABLE IF NOT EXISTS journal_migration (name TEXT PRIMARY KEY);
+                    CREATE TABLE IF NOT EXISTS pending_review (
+                        session TEXT, record TEXT, category TEXT NOT NULL, PRIMARY KEY(session,record)
+                    );
+                    CREATE TABLE IF NOT EXISTS native_review (
+                        project TEXT, lab TEXT, claim TEXT, reading TEXT, notice TEXT,
+                        receipt TEXT NOT NULL, horizon TEXT NOT NULL, standing TEXT,
+                        PRIMARY KEY(project,lab,claim,reading,notice)
+                    );
+                """)
+                if not db.execute("SELECT 1 FROM journal_migration WHERE name='input-links'").fetchone():
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("""INSERT OR IGNORE INTO journal_link
+                        SELECT e.record,json_extract(i.value,'$.role'),json_extract(i.value,'$.target'),
+                               coalesce(json_extract(i.value,'$.qualifier'),'')
+                        FROM entry e,json_each(e.document,'$.inputs') i WHERE e.record IS NOT NULL""")
+                    db.execute("INSERT OR IGNORE INTO journal_migration VALUES ('input-links')")
+                    db.commit()
+                if not db.execute("SELECT 1 FROM journal_migration WHERE name='review-generation'").fetchone():
+                    db.execute("BEGIN IMMEDIATE")
+                    if "generation" not in {row[1] for row in db.execute("PRAGMA table_info(pending_review)")}:
+                        db.execute("ALTER TABLE pending_review ADD COLUMN generation BLOB")
+                    db.execute("DROP TRIGGER IF EXISTS queue_confirmed_review")
+                    db.execute("""CREATE TRIGGER queue_confirmed_review AFTER UPDATE OF record ON entry
+                        WHEN OLD.record IS NULL AND NEW.record IS NOT NULL
+                        AND (json_extract(NEW.document,'$.fields.category')='correction'
+                             OR json_extract(NEW.document,'$.fields.assertion.difference_above') IS NOT NULL)
+                        BEGIN
+                            INSERT OR IGNORE INTO pending_review(session,record,category) VALUES (
+                                NEW.session,NEW.record,json_extract(NEW.document,'$.fields.category'));
+                        END""")
+                    # Earlier versions could retire a notice after its first 16 claims.
+                    db.execute("""INSERT OR IGNORE INTO pending_review(session,record,category)
+                        SELECT session,record,'correction' FROM entry WHERE record IS NOT NULL
+                        AND json_extract(document,'$.fields.category')='correction'
+                        AND NOT EXISTS (SELECT 1 FROM journal_migration WHERE name='review-generation')""")
+                    db.execute("INSERT OR IGNORE INTO journal_migration VALUES ('review-generation')")
+                    db.commit()
                 yield db
         finally:
             db.close()
 
-    def call(self, lab, *args, timeout=2):
+    def call(self, lab, *args, executable=None, input_text=None, timeout=2):
+        executable = executable or self.nao
         try:
             result = subprocess.run(
-                archive_command(self.nao, lab, *args), capture_output=True, text=True, timeout=timeout,
+                archive_command(executable, lab, *args), input=input_text, capture_output=True, encoding="utf-8", timeout=timeout,
             )
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise DeliveryError(f"The standalone NAOME Protocol CLI at {self.nao} is unavailable or timed out.") from error
+            raise DeliveryError(f"The standalone NAOME Protocol CLI at {executable} is unavailable or timed out.") from error
         if result.returncode:
+            if result.stderr.strip() == "Error: unsupported archive layout":
+                raise UnsupportedArchiveLayout()
             if "unexpected argument '--db'" in result.stderr:
-                raise DeliveryError(wrong_cli(self.nao))
+                raise DeliveryError(wrong_cli(executable))
             raise DeliveryError("NAOME Protocol did not accept the command. Queued records are retained.")
         try:
             return json.loads(result.stdout) if result.stdout.strip() else None
@@ -160,6 +217,15 @@ class Bridge:
         if scope in self.projects:
             labs, _ = self.project_labs(scope)
             return next((lab for lab in labs.values() if lab["path"] == binding["lab"]), None)
+
+    def review_snapshot(self, binding):
+        # A Bridge handles one MCP request or hook. Reuse the same approved inventory within it.
+        key = (binding["project"], binding["lab"])
+        if key not in self.review_snapshots:
+            from pinned_evidence import PinnedEvidence
+            lab = self.configured_lab(binding)
+            self.review_snapshots[key] = PinnedEvidence(self, binding) if lab and lab["search_head"] is not None else None
+        return self.review_snapshots[key]
 
     def lab_allowed(self, binding):
         return self.configured_lab(binding) is not None
@@ -322,34 +388,107 @@ class Bridge:
         if not archive_file(lab).is_file():
             raise DeliveryError("The selected laboratory archive is unavailable.")
 
-    def enqueue(self, binding, event, category, subject, fields, references=()):
+    def validate_inputs(self, binding, category, inputs):
+        typed = [edge for edge in inputs if edge["role"] != "references"]
+        if not typed:
+            return {}
+        targets = sorted({edge["target"] for edge in typed})
+        placeholders = ",".join("?" for _ in targets)
+        with self.open() as db:
+            documents = {row[0]: json.loads(row[1]) for row in db.execute(
+                f"SELECT e.record,e.document FROM entry e JOIN binding b USING(session) "
+                f"WHERE b.project=? AND b.lab=? AND e.record IN ({placeholders})",
+                (binding["project"], binding["lab"], *targets),
+            )}
+        lab = self.configured_lab(binding)
+        for target in targets:
+            if target in documents:
+                continue
+            head = lab["search_head"] if lab else None
+            if isinstance(head, str) and ID.fullmatch(head):
+                try:
+                    document = self.call(lab["path"], "show", head, target, executable=lab["nao"])
+                except DeliveryError:
+                    document = None
+                if isinstance(document, dict) and document.get("scope") == (lab["search_scope"] or binding["project"]):
+                    documents[target] = document
+            if target not in documents:
+                raise ValueError("A typed input needs a confirmed lab receipt or a readable record in its approved scope.")
+        contextual_kinds = {"question", "plan", "claim", "notice"}
+        for edge in typed:
+            kind = documents[edge["target"]]["kind"]
+            if edge["role"] in {"reading", "replacement-reading"}:
+                reading_value(documents[edge["target"]])
+            allowed = TARGET_KINDS.get(edge["role"])
+            if allowed and kind not in allowed:
+                raise ValueError(f"The {edge['role']} link cannot point to a {kind} record.")
+            if edge["role"] == "evidence" and kind in contextual_kinds:
+                raise ValueError("Cite the evidence behind the assertion as evidence.")
+        if category == "claim" and not any(
+            edge["role"] in SUPPORT_ROLES and documents[edge["target"]]["kind"] not in contextual_kinds
+            for edge in typed
+        ):
+            raise ValueError("A claim needs supporting evidence beyond a question, plan, claim or notice.")
+
+        return documents
+
+    @staticmethod
+    def research_context(db, binding, category, inputs):
+        if category in {"question", "correction"} or any(edge["role"] in ("question", "plan") for edge in inputs):
+            return []
+        params = (binding["session"], binding["turn"])
+        select = ("SELECT record,offset,document FROM entry WHERE session=? AND event GLOB 'research:*' "
+                  "AND json_extract(document,'$.fields.codex_turn')=? ")
+        question = db.execute(select + "AND json_extract(document,'$.kind')='question' ORDER BY offset DESC LIMIT 1",
+                              params).fetchone()
+        if not question or not question["record"]:
+            return []
+        context = [{"role": "question", "target": question["record"]}]
+        if category != "method":
+            plan = db.execute(select + "AND json_extract(document,'$.kind')='plan' AND offset>? "
+                              "ORDER BY offset DESC LIMIT 1", (*params, question["offset"])).fetchone()
+            if plan and plan["record"] and context[0] in json.loads(plan["document"])["inputs"]:
+                context.append({"role": "plan", "target": plan["record"]})
+        return context
+
+    def enqueue(self, binding, event, category, subject, fields, inputs=()):
         document = {
-            "kind": KINDS[category],
-            "subject": subject,
-            "scope": binding["project"],
+            "kind": KINDS[category], "subject": subject, "scope": binding["project"],
             "fields": {**fields, "category": category, "codex_session": binding["codex_session"],
                        "event_key": event},
-            "inputs": [{"role": "references", "target": value} for value in references],
+            "inputs": list(inputs),
         }
-        body = encode(document)
         session = binding["session"]
         with self.open() as db:
             db.execute("BEGIN IMMEDIATE")
-            route = db.execute("SELECT destination FROM turn_route WHERE session=? AND turn=?",
+            route = db.execute("SELECT t.destination,c.active_turn FROM turn_route t "
+                               "JOIN conversation c ON c.session=t.session WHERE t.session=? AND t.turn=?",
                                (binding["codex_session"], binding["turn"])).fetchone()
-            if not route or route["destination"] != session:
-                raise DeliveryError("The lab for this turn changed. Retry capture using the selected lab.")
+            research = event.startswith("research:")
+            if (not route or route["destination"] != session
+                    or (research and route["active_turn"] != binding["turn"])):
+                raise DeliveryError("The lab or active turn changed. Retry capture using the selected lab.")
             old = db.execute("SELECT offset, document FROM entry WHERE session=? AND event=?",
                              (session, event)).fetchone()
             if old:
-                if old["document"] != body:
+                # MCP event IDs hash the explicit request. Hook IDs are supplied by Codex.
+                # Keep the original context when a hook is replayed after the question changes.
+                saved = json.loads(old["document"])
+                if not research and any(saved[key] != document[key] for key in ("kind", "subject", "scope", "fields")):
                     raise ValueError("This event identity already refers to different content.")
-                return old["offset"]
+                return old["offset"], saved
+            if category == "claim" and fields.get("assertion"):
+                reading = initial_readings(document)[0]
+                checked = review(db, binding, reading, {"fields": {}, "inputs": []}, self.review_snapshot(binding))
+                if checked["notices"]:
+                    raise ValueError("The cited reading has a correction. Review the evidence and cite the replacement.")
+            document["inputs"].extend(self.research_context(db, binding, category, inputs))
+            body = encode(document)
             offset = db.execute("SELECT COALESCE(MAX(offset)+1,0) FROM entry WHERE session=?",
                                 (session,)).fetchone()[0]
             db.execute("INSERT INTO entry(session,offset,event,document) VALUES (?,?,?,?)",
                        (session, offset, event, body))
-        return offset
+        return offset, document
 
     @staticmethod
     def document(row):
@@ -378,6 +517,10 @@ class Bridge:
             progress = {"pending_local": local, "local_record": record[0] if record else None}
             if include_chat:
                 destinations = self.pending_destinations(db, binding)
+                progress["chat_pending_reviews"] = db.execute(
+                    "SELECT count(*) FROM pending_review p JOIN binding b USING(session) WHERE b.project=? "
+                    "AND p.session IN (SELECT destination FROM turn_route WHERE session=? UNION SELECT ?)",
+                    (binding["project"], binding["codex_session"], binding["codex_session"])).fetchone()[0]
                 progress["chat_pending_local"] = sum(row["pending_local"] for row in destinations)
         return progress
 
@@ -391,18 +534,18 @@ class Bridge:
                 "ORDER BY e.captured_at DESC, e.rowid DESC LIMIT ?",
                 (binding["project"], binding["lab"], limit),
             ).fetchall()
-        receipts = []
-        for row in rows:
-            document = json.loads(row["document"])
-            fields = document["fields"]
-            receipts.append({
-                "record_id": row["record"], "title": document["subject"],
-                "category": fields["category"],
-                "captured_at": row["captured_at"].replace(" ", "T") + "Z",
-                "summary": fields.get("summary"), "sources": fields.get("sources", []),
-                "linked_records": [link["target"] for link in document.get("inputs", [])
-                                   if link["role"] == "references"],
-            })
+            receipts = []
+            for row in rows:
+                document = json.loads(row["document"])
+                fields = document["fields"]
+                receipts.append({
+                    "record_id": row["record"], "title": document["subject"],
+                    "category": fields["category"],
+                    "captured_at": row["captured_at"].replace(" ", "T") + "Z",
+                    "summary": fields.get("summary"), "sources": fields.get("sources", []),
+                    **record_details(document),
+                    **({"review": review(db, binding, row["record"], document, self.review_snapshot(binding))} if document["kind"] == "claim" else {}),
+                })
         return receipts
 
     def archive(self, binding, offset=None, budget=2):
@@ -419,7 +562,11 @@ class Bridge:
                 if not row or row["record"] is not None:
                     return {"local_record": row["record"] if row else None}
                 rows = (row,)
-        result = self.archive_rows(binding["lab"], rows, budget)
+        lab = self.configured_lab(binding)
+        if lab:
+            result = self.archive_rows(lab, rows, budget)
+        else:
+            result = {"local_retry": "The original lab is no longer configured."}
         if offset is not None:
             with self.open() as db:
                 row = db.execute("SELECT record FROM entry WHERE session=? AND offset=?", (session, offset)).fetchone()
@@ -431,25 +578,23 @@ class Bridge:
         retry = {}
         if rows:
             try:
-                self.require_lab(lab)
+                self.require_lab(lab["path"])
             except DeliveryError as error:
                 return {"local_retry": str(error)}
         for row in rows:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            with tempfile.NamedTemporaryFile(mode="w", dir=self.state.parent, suffix=".json",
-                                             encoding="utf-8") as evidence:
-                evidence.write(encode(self.document(row)))
-                evidence.flush()
-                try:
-                    record = self.call(lab, "put", evidence.name,
-                                       timeout=min(1.5, remaining))
-                    if not isinstance(record, str) or not ID.fullmatch(record):
-                        raise DeliveryError("NAOME did not acknowledge the local record.")
-                except DeliveryError as error:
-                    retry = {"local_retry": str(error)}
-                    continue
+            try:
+                record = self.call(lab["path"], "put", "/dev/stdin", executable=lab["nao"],
+                                   input_text=encode(self.document(row)), timeout=min(1.5, remaining))
+                if not isinstance(record, str) or not ID.fullmatch(record):
+                    raise DeliveryError("NAOME did not acknowledge the local record.")
+            except UnsupportedArchiveLayout as error:
+                return {"local_retry": str(error)}
+            except DeliveryError as error:
+                retry = {"local_retry": str(error)}
+                continue
             with self.open() as db:
                 db.execute("UPDATE entry SET record=? WHERE session=? AND offset=?",
                            (record, row["session"], row["offset"]))
@@ -466,6 +611,20 @@ class Bridge:
             "GROUP BY b.session, b.project, b.lab ORDER BY b.session", (binding["project"], session, session),
         ).fetchall()
 
+    def finish_review(self, binding, identifier, category, deadline=None):
+        if category == "correction":
+            return review_correction(self, binding, identifier, deadline)
+        with self.open() as db:
+            work = db.execute("SELECT generation FROM pending_review WHERE session=? AND record=?",
+                              (binding["session"], identifier)).fetchone()
+        result = assess(self, binding, identifier)
+        snapshot = self.review_snapshot(binding)
+        if work and not (snapshot and snapshot.retry):
+            with self.open() as db:
+                db.execute("DELETE FROM pending_review WHERE session=? AND record=? AND generation IS ?",
+                           (binding["session"], identifier, work[0]))
+        return {"review": result}
+
     def flush(self, binding):
         """Retry this chat's accepted records using their original lab."""
         with self.open() as db:
@@ -480,4 +639,17 @@ class Bridge:
             local = self.archive(destination, budget=remaining)
             if "local_retry" in local:
                 progress["local_retry"] = local["local_retry"]
+        with self.open() as db:
+            reviews = db.execute(
+                "SELECT p.*, b.project, b.lab FROM pending_review p JOIN binding b USING(session) WHERE b.project=? "
+                "AND p.session IN (SELECT destination FROM turn_route WHERE session=? UNION SELECT ?) ORDER BY p.rowid LIMIT 8",
+                (binding["project"], binding["codex_session"], binding["codex_session"])).fetchall()
+        for row in reviews:
+            if time.monotonic() >= deadline:
+                break
+            if self.lab_allowed(row):
+                try:
+                    self.finish_review(row, row["record"], row["category"], deadline)
+                except (DeliveryError, ValueError, OSError, sqlite3.Error, KeyError, TypeError):
+                    progress["review_retry"] = "A confirmed record is waiting for claim review."
         return {**self.status(binding, include_chat=True), **progress}

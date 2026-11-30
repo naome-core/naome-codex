@@ -1,4 +1,4 @@
-"""Upgrade synthetic archives written by Codex commit 38191b3 with Network v0.4.0."""
+"""Exercise an upgrade with two incompatible archives and an outstanding journal entry."""
 
 import gzip
 import json
@@ -7,7 +7,7 @@ import sqlite3
 import tempfile
 from pathlib import Path
 
-from integration import NAO, call, cli, prompt, value
+from integration import NAO, call, cli, initialize, prompt, value
 
 FIXTURES = Path(__file__).with_name("fixtures")
 
@@ -50,43 +50,58 @@ def main():
                 ))
         config.write_text(json.dumps(settings))
 
+        token, context = prompt(env, workspace, "legacy-beta", "upgraded")
+        assert "Unsupported archive layout" in context
         for name, data in fixtures.items():
-            token, _ = prompt(env, workspace, "legacy-" + name, "upgraded")
-            assert value(env, "research_status", binding_token=token)["chat_pending_local"] == 0
-            recent = call(env, "list_recent_research", binding_token=token, lab=name)
-            assert recent["structuredContent"]["records"][0]["record_id"] == data["record"]
-            details = recent["_meta"]["naome/research-details"][data["record"]]
-            assert details["summary"] == data["document"]["fields"]["summary"]
-            old = call(env, "search_research", binding_token=token, lab=name, query=data["record"])
-            search = old["structuredContent"]
-            assert search["head"] == data["snapshot"] and search["hits"][0]["record_id"] == data["record"]
-            lab = root / name
-            document = cli(lab, "show", data["snapshot"], data["record"])
-            assert document["subject"] == data["title"] and document["fields"].get("naome_job") == data["job"]
+            message = value(env, "search_research", error=True, binding_token=token, lab=name, query=data["record"])
+            assert "Unsupported archive layout" in message and "new lab directory" in message
+        alpha = fixtures["alpha"]
+        recent = call(env, "list_recent_research", binding_token=token, lab="alpha")
+        assert recent["structuredContent"]["records"][0]["record_id"] == alpha["record"]
+        details = recent["_meta"]["naome/research-details"][alpha["record"]]
+        assert details["summary"] == alpha["document"]["fields"]["summary"]
+        assert value(env, "list_recent_research", binding_token=token, lab="beta")["records"] == []
 
-            value(env, "select_lab", binding_token=token, lab=name)
-            title = f"Upgraded {name} evidence"
-            created = call(env, "record_research", binding_token=token, category="result", title=title,
-                           summary=f"Readback after upgrade for {name}.", sources=[], linked_records=[data["record"]])
-            card = created["structuredContent"]
-            assert card["title"] == title and card["lab"] == name
-            identifier = card["record_id"]
-            new_head = cli(lab, "snapshot", "New evidence", "--root", identifier)
-            labs[name]["search_head"] = new_head
-            config.write_text(json.dumps(settings))
+        current = root / "current"
+        initialize(current)
+        labs["current"] = {"archive": {"directory": str(current), "nao": str(NAO)}}
+        project = settings["projects"]["fixture"]
+        project.update(managed=True, default_lab="beta")
+        config.write_text(json.dumps(settings))
+        assert "Unsupported archive layout" in value(env, "create_project", error=True, project="fixture")
+        project["default_lab"] = "current"
+        config.write_text(json.dumps(settings))
+        assert value(env, "create_project", project="fixture")["lab"]["directory"] == str(current)
+        token, _ = prompt(env, workspace, "legacy-beta", "current-archive")
+        retried = value(env, "retry_research_delivery", binding_token=token)
+        assert retried["pending_local"] == 0 and retried["chat_pending_local"] == 1
+        assert "Unsupported archive layout" in retried["local_retry"]
+        assert value(env, "list_recent_research", binding_token=token)["records"] == []
 
-            found = call(env, "search_research", binding_token=token, lab=name, query="upgraded")
-            hit, = found["structuredContent"]["hits"]
-            assert hit["record_id"] == identifier and hit["links"] == [{"role": "references", "target": data["record"]}]
-            assert cli(lab, "show", new_head, identifier)["subject"] == title
-            assert not (lab / "node.json").exists() and not (lab / "identity.key").exists()
-
+        # A pinned lab must use its own binary for status, delivery and search.
+        settings["nao"] = str(root / "unavailable-global-cli")
+        config.write_text(json.dumps(settings))
+        assert value(env, "create_project", project="fixture")["lab"]["directory"] == str(current)
+        receipt = value(env, "record_research", binding_token=token, category="question", title="New evidence",
+                        summary="Can the new archive accept evidence?", sources=[])
+        assert receipt["lab"] == "current"
+        identifier = receipt["local_record"]
+        head = cli(current, "snapshot", "Current archive", "--root", identifier)
+        labs["current"]["search_head"] = head
+        config.write_text(json.dumps(settings))
+        found = value(env, "lookup_research", binding_token=token, query=identifier)
+        assert found["head"] == head and found["hits"][0]["record_id"] == identifier
+        assert cli(current, "show", head, identifier)["subject"] == "New evidence"
+        labs["current"]["archive"]["nao"] = "relative/path"
+        config.write_text(json.dumps(settings))
+        assert "absolute nao" in value(env, "create_project", error=True, project="fixture")
+        for name in fixtures:
+            original = gzip.decompress((FIXTURES / f"legacy-{name}.sqlite.gz").read_bytes())
+            assert (root / name / "archive.sqlite").read_bytes() == original
         with sqlite3.connect(journal) as db:
-            recovered = db.execute("SELECT record,job,head FROM entry WHERE session=? AND offset=0", ("legacy-beta",))
-            beta = fixtures["beta"]
-            assert recovered.fetchone() == (beta["record"], beta["job"], None)
-            assert db.execute("SELECT count(*) FROM entry WHERE record IS NULL").fetchone()[0] == 0
-        print("PASS: two pre-upgrade SQLite archives and their journal retain record IDs, snapshots, and local writes.")
+            pending = db.execute("SELECT b.lab,e.job FROM entry e JOIN binding b USING(session) WHERE e.record IS NULL")
+            assert pending.fetchall() == [(str(root / "beta"), fixtures["beta"]["job"])]
+        print("PASS: legacy archive bytes, receipts and pending destinations survive the switch to a new archive.")
 
 
 if __name__ == "__main__":

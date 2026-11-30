@@ -78,7 +78,8 @@ def main():
         project["labs"]["B"] = removed
         config.write_text(json.dumps(settings))
         late = tool_event("two", "late")
-        assert "in the local archive as" in json.dumps(late) and tool_event("two", "late") == late
+        assert late == {} and tool_event("two", "late") == late
+        assert value(env, "inspect_research", error=True, binding_token=a2, tool_call_id="late")
         assert value(env, "retry_research_delivery", binding_token=a2)["chat_pending_local"] == 0
 
         selected = value(env, "list_recent_research", binding_token=a2, lab="B")["records"][0]
@@ -96,6 +97,8 @@ def main():
         assert "Use select_lab" in value(env, "record_research", error=True, binding_token=unselected,
                                         category="hypothesis", title="Needs a lab", summary="No default.", sources=[])
         value(env, "select_lab", binding_token=unselected, lab="B", remember=True)
+        lookup = value(env, "inspect_research", binding_token=unselected, tool_call_id="late")
+        assert lookup["fields"]["codex_turn"] == "two" and lookup["lab"] == "B"
         _, remembered = prompt(env, workspace, session, "five")
         assert "selected lab B" in remembered
         print("PASS: lab routing, late events, destination retention, and local retry.")

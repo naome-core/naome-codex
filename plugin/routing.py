@@ -17,10 +17,22 @@ def configured_labs(project):
     for name, settings in labs.items():
         if not re.fullmatch(NAME, name) or name.casefold() in resolved:
             raise ValueError("NAOME lab names must be distinct letters, numbers, dashes or underscores.")
-        path = Path(settings["directory"])
+        # A pinned archive keeps its directory and CLI together. Older plugins
+        # require a top-level directory and cannot open it with their global CLI.
+        if "archive" in settings:
+            archive = settings["archive"]
+            if "directory" in settings or not isinstance(archive, dict):
+                raise ValueError("Use an archive with its own directory and nao path.")
+            executable = archive.get("nao")
+            if not isinstance(executable, str) or not Path(executable).is_absolute():
+                raise ValueError("A pinned archive requires an absolute nao executable path.")
+            path = Path(archive["directory"])
+        else:
+            executable = None
+            path = Path(settings["directory"])
         if not path.is_absolute():
             raise ValueError("Lab directories must be absolute.")
-        resolved[name.casefold()] = {"name": name, "path": str(path.resolve()),
+        resolved[name.casefold()] = {"name": name, "path": str(path.resolve()), "nao": executable,
                                      "search_head": settings.get("search_head"),
                                      "search_scope": settings.get("search_scope")}
     if len({lab["path"] for lab in resolved.values()}) != len(resolved):
