@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -62,15 +63,15 @@ def verify(codex, work):
 
 
 def main(codex):
-    scratch = tempfile.TemporaryDirectory(prefix="naome-host-")
+    scratch = Path(tempfile.mkdtemp(prefix="naome-host-")).resolve()
     try:
-        verify(codex, Path(scratch.name).resolve())
+        verify(codex, scratch)
     finally:
         # The native Windows host can exit before its helpers release their directory handles.
         deadline = time.monotonic() + 15
         while True:
             try:
-                scratch.cleanup()
+                shutil.rmtree(scratch)
                 break
             except PermissionError:
                 if os.name != "nt" or time.monotonic() >= deadline:
