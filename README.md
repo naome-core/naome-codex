@@ -11,11 +11,11 @@ NAOME Codex creates research projects and records, searches, and displays eviden
 
 ## Create a project
 
-Ask Naome to create a project with a short name such as `calibration-study`. The `create_project` tool creates a workspace under `~/Documents/NAOME Projects`, initializes its `archive.sqlite` under `~/Library/Application Support/NAOME Codex/Archives`, and enrolls the workspace. Open the returned workspace in Codex to record evidence. Repeating the same managed project name returns the original workspace and archive. Optional `provisioning.workspace_root` and `provisioning.archive_root` settings override the parent directories.
+Ask Naome to create a project with a short name such as `calibration-study`. The `create_project` tool creates a workspace under `~/Documents/NAOME Projects`, initializes its `archive.sqlite` in the plugin’s `Archives` directory, and enrolls the workspace. Open the returned workspace in Codex to record evidence. Repeating the same managed project name returns the original workspace and archive. Optional `provisioning.workspace_root` and `provisioning.archive_root` settings override the parent directories.
 
 ## Use in Codex
 
-1. Set the standalone `nao` executable in `~/Library/Application Support/NAOME Codex/config.json` or make it available on the plugin's PATH. To enroll an existing workspace, specify its working directory and the lab directory containing `archive.sqlite`.
+1. Make the standalone `nao` executable available on the plugin's PATH or set its absolute path in `config.json`. Find this file under `~/Library/Application Support/NAOME Codex` on macOS and `%LOCALAPPDATA%\NAOME Codex` on Windows. To enroll an existing workspace, specify its working directory and the lab directory containing `archive.sqlite`.
 
    ```json
    {
@@ -129,7 +129,7 @@ For paired positions, a claim with `assertion: {"difference_above": 10, "unit": 
 
 ## Verify
 
-The plugin and CI use the same [Protocol release pin and platform archive checksums](plugin/protocol-release.json). Set `NAO_TEST_BINARY` to the verified executable or install it at `~/.cargo/bin/nao`.
+The plugin and CI use the same [Protocol release pin and platform archive checksums](plugin/protocol-release.json). Set `NAO_TEST_BINARY` to the verified executable or put its directory on PATH.
 
 ```sh
 python3 tests/plugin_launch.py
