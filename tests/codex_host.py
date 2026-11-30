@@ -55,7 +55,10 @@ def verify(codex, work):
             assert "" not in titles and len(titles) == len(actual) == 5, actual
             server, = request(3, "mcpServerStatus/list", {"serverName": "naome"})["data"]
             assert server["pluginId"] == PLUGIN and server["serverInfo"]["version"] == version, server
-            assert {"create_project", "lookup_research", "capture_research"} <= set(server["tools"]), server
+            tools = server["tools"]
+            assert {"create_project", "lookup_research", "capture_research", "show_research"} <= set(tools), server
+            assert "resourceUri" in tools["show_research"]["_meta"]["ui"], tools["show_research"]
+            assert all("ui" not in tool.get("_meta", {}) for name, tool in tools.items() if name != "show_research"), tools
             print(f"PASS: Codex installed v{version}, selected {len(actual)} hooks and discovered "
                   f'{len(server["tools"])} MCP tools.')
         finally:

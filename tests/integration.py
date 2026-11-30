@@ -129,7 +129,7 @@ def main():
             assert "Routine work uses automatic hooks" in context and "lookup_research" in context
             assert re.search(r"binding_token [A-Za-z0-9_-]+", context)
 
-        uri = "ui://naome/research-card-v3.html"
+        uri = "ui://naome/research-card-v4.html"
         legacy_uri = "ui://naome/research-card-v1.html"
         previous_uri = "ui://naome/research-card-v2.html"
         responses = mcp([{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
@@ -147,14 +147,14 @@ def main():
         descriptors = {item["name"]: item for item in responses[1]["result"]["tools"]}
         assert descriptors.keys() == {
             "create_project", "research_status", "select_lab", "resume_research",
-            "lookup_research", "inspect_research", "assess_research", "capture_research", "retry_research_delivery",
+            "lookup_research", "show_research", "inspect_research", "assess_research", "capture_research", "retry_research_delivery",
         }
         assert descriptors["lookup_research"]["annotations"]["readOnlyHint"] is True
         assert descriptors["capture_research"]["annotations"]["readOnlyHint"] is False
         assert "record_research" not in descriptors
         assert descriptors["capture_research"]["inputSchema"]["properties"]["delivery"]["enum"] == ["local"]
         card_tools = {name: item["_meta"] for name, item in descriptors.items() if "_meta" in item}
-        assert card_tools.keys() == {"capture_research", "lookup_research"}
+        assert card_tools.keys() == {"show_research"}
         assert all(meta == {"ui": {"resourceUri": uri}, "openai/ui": {"preferredModelDisplayMode": "inline"}}
                    for meta in card_tools.values())
         mime = "text/html;profile=mcp-app"
@@ -182,6 +182,9 @@ def main():
         empty = call_tool("list_recent_research", token)
         assert json.loads(empty["content"][0]["text"])["records"] == []
         assert "structuredContent" not in empty
+        assert call_tool("show_research", token)["structuredContent"]["records"] == []
+        bad_show = call_tool("show_research", token, view="question")
+        assert bad_show["isError"] and bad_show["structuredContent"] == {"display_error": True}
         assert tool("search_research", token, query="calibration")[0]
         hypothesis = call_tool("record_research", token, category="hypothesis",
                                title="Offline hypothesis", summary="The archive is available locally.", sources=[])
@@ -219,6 +222,9 @@ def main():
                                   summary=summary, sources=sources, linked_records=[origin])
         assert set(short_receipt) == {"isError", "content"} and not short_receipt["isError"]
         assert json.loads(short_receipt["content"][0]["text"])["local_record"] == record
+        shown = call_tool("show_research", token, record_id=record)
+        assert not shown["isError"] and shown["structuredContent"] == recorded["structuredContent"]
+        assert shown["_meta"] == recorded["_meta"]
 
         # A newer receipt in a different project must stay separate even on a shared lab.
         other_token = token_for(desk, "other-project-receipts")
@@ -246,7 +252,7 @@ def main():
         recent_result = call_tool("list_recent_research", reader, limit=10)
         assert not recent_result["isError"], recent_result
         recent = json.loads(recent_result["content"][0]["text"])
-        displayed = call_tool("lookup_research", reader, limit=10, display=True)
+        displayed = call_tool("show_research", reader, limit=10)
         assert all(displayed[key] == recent_result[key] for key in ("structuredContent", "_meta"))
         assert recent_result["structuredContent"] == recent
         assert recent_result["_meta"] == {"naome/research-details": {
@@ -315,6 +321,7 @@ def main():
         assert (selected["project"], selected["lab"]) == ("other-research", "default")
         assert [item["record_id"] for item in selected["records"]] == [other_record]
         search = call_tool("search_research", reader, query=other_record, **other_target)["structuredContent"]
+        assert search == call_tool("show_research", reader, query=other_record, **other_target)["structuredContent"]
         assert search == call_tool("lookup_research", reader, query=other_record, display=True, **other_target)["structuredContent"]
         assert search["project"] == "other-research" and search["hits"][0]["record_id"] == other_record
         background = call_tool("lookup_research", reader, query=other_record, detail="full", **other_target)

@@ -1,6 +1,7 @@
 """Read acknowledged work in progress and scoped native research reports."""
 
 import json
+import re
 import time
 
 from archive_search import TIMEOUT, approved_snapshot, matches_scope, recheck_read, recheck_review, search_runtime
@@ -9,6 +10,11 @@ from claim_review import live_impact, review
 from evidence import ID, record_details
 
 LIMIT = 64
+TASK_LIMIT = 16
+RECORD_REFERENCE = re.compile(r"1:[012]:[0-9a-f]{64}")
+NATIVE_COVERAGE_REASONS = {
+    "candidate_budget", "record_budget", "dependency_budget", "byte_budget", "unavailable_record", "unavailable_input",
+}
 
 
 def receipt_view(bridge, target, identifier):
@@ -46,21 +52,49 @@ def question_view(report, root, head, scope):
         raise DeliveryError("NAOME returned a different question or snapshot.")
     records = report["records"]
     visible = [r for r in records if matches_scope(r, scope)]
+    reasons = {reason for reason in report.get("coverage_reasons", ()) if reason in NATIVE_COVERAGE_REASONS}
+    if report["limited_coverage"] and not reasons:
+        reasons.add("protocol_limited")
+    if len(visible) < len(records):
+        reasons.add("scope_filtered")
+    if len(visible) > LIMIT:
+        reasons.add("display_limit")
     # Always include the question in a truncated view.
     visible.sort(key=lambda row: row["id"] != root)
     visible = visible[:LIMIT]
     ids = {r["id"] for r in visible}
     if root not in ids:
         raise DeliveryError("The question is unavailable in the approved scope.")
-    limited = report["limited_coverage"] or len(records) != len(visible)
+    assessments = {r["id"] for r in visible if r["kind"] == "assessment"}
     rows = []
     for record in visible:
         links = [edge for edge in record["links"] if edge["target"] in ids]
-        limited = limited or len(links) != len(record["links"])
-        rows.append({"record_id": record["id"], "kind": record["kind"], "title": record["subject"],
-                     "text": record.get("text"), "inputs": links,
-                     **{k: record[k] for k in ("selection_status", "reported_standing", "open_checks") if record.get(k)}})
-    return {"records": rows, "limited_coverage": limited}
+        if len(links) != len(record["links"]):
+            reasons.add("linked_records_omitted")
+        row = {"record_id": record["id"], "kind": record["kind"], "title": record["subject"],
+               "text": record.get("text"), "inputs": links,
+               **{k: record[k] for k in ("selection_status", "reported_standing", "open_checks") if record.get(k)}}
+        tasks = record.get("carried_open_tasks")
+        if record["kind"] == "assessment" and tasks:
+            predecessor = (record.get("assessment_scope") or {}).get("reassessed_from")
+            if predecessor in assessments:
+                row["reassessed_from"] = predecessor
+                row["carried_open_tasks"] = [carried_task(task, ids) for task in tasks[:TASK_LIMIT]]
+                if len(tasks) > TASK_LIMIT:
+                    reasons.add("task_limit")
+            else:
+                reasons.add("predecessor_omitted")
+        rows.append(row)
+    return {"records": rows, "limited_coverage": bool(reasons), "coverage_reasons": sorted(reasons)}
+
+
+def carried_task(task, visible):
+    key = task["key"]
+    message = RECORD_REFERENCE.sub(
+        lambda match: match[0] if match[0] in visible else "[unavailable record]", task["message"],
+    )
+    return {"code": key["code"], "message": message,
+            **{name: key[name] for name in ("argument", "condition") if key.get(name) in visible}}
 
 
 def inspect_research(bridge, binding, arguments, session):
@@ -131,7 +165,9 @@ def inspect_research(bridge, binding, arguments, session):
                                      "basis": "approved_snapshot", "head": head, "scope": scope}
                 else:
                     row["review"] = review(db, target, identifier, document, pinned, historical=True)
-                data["limited_coverage"] |= row["review"]["limited_coverage"]
+                if row["review"]["limited_coverage"] and "claim_review_incomplete" not in data["coverage_reasons"]:
+                    data["coverage_reasons"].append("claim_review_incomplete")
+                    data["limited_coverage"] = True
     else:
         native = bridge.call(target["lab"], "impact", head, root, "--compact", "--budget", "512",
                              executable=executable, timeout=8)

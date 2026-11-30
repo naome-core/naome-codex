@@ -235,7 +235,11 @@ replay.receive({ ...searched, isError: true });
 assert.equal(replay.results.hidden, true);
 assert.equal(replay.messages.at(-1).params.height, 0);
 replay.receive({ structuredContent: { ...searched.structuredContent, hits: [] } });
-assert.equal(replay.results.hidden, true);
+assert.equal(replay.results.hidden, false);
+assert.equal(replay.notice.textContent, 'No research records found.');
+replay.receive({ isError: true, structuredContent: { display_error: true } });
+assert.equal(replay.results.hidden, false);
+assert.equal(replay.notice.textContent, 'The research view could not be opened.');
 replay.receive({ structuredContent: { ...searched.structuredContent, query_limited: false,
   index_complete: false, coverage: 'index_incomplete' } });
 assert.equal(replay.notice.hidden, false);
@@ -253,4 +257,24 @@ assert.equal(replay.results.hidden, true);
 assert.equal(replay.records.children.length, 0);
 assert.equal(replay.messages.at(-1).id, 2);
 assert.equal(view.messages.concat(replay.messages).some(message => message.method === 'tools/call'), false);
-console.log('Verified shared write, recent and search cards, disclosure, localization and empty states.');
+
+const question = widget('de-DE');
+const successor = '1:0:' + '3'.repeat(64);
+question.receive({ structuredContent: {
+  view: 'question', record_id: record, head, project: 'calibration', lab: 'A', limited_coverage: true,
+  coverage_reasons: ['candidate_budget', 'unavailable_input'],
+  records: [
+    {record_id: record, title: 'What did we learn?', kind: 'question'},
+    {record_id: linked, title: 'Predecessor', kind: 'assessment'},
+    {record_id: successor, title: 'Reassessment', kind: 'assessment', reassessed_from: linked,
+      carried_open_tasks: [{code: 'review-criterion', message: 'missing review for dating'}]},
+  ],
+} });
+assert.match(question.notice.textContent, /Scanlimit für Kandidaten/);
+assert.match(question.notice.textContent, /verknüpfte Eingaben/);
+assert.equal(question.card(1)('h2').textContent, 'Reassessment');
+assert.equal(question.card(1)('dl').hidden, false);
+assert.equal(details(question.card(1))['Offene Aufgaben aus der vorherigen Bewertung'], 'missing review for dating');
+assert.equal(details(question.card(1))['Vorherige Bewertung'], linked);
+assert.equal(question.card(2)('dl').hidden, true);
+console.log('Verified research cards, question coverage and prior tasks, localization, and empty and error states.');

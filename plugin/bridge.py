@@ -31,6 +31,12 @@ class UnsupportedArchiveLayout(DeliveryError):
                          f"For nao v{PROTOCOL_VERSION}, initialize archive.sqlite in a new lab directory.")
 
 
+def unsupported_archive(failure):
+    return isinstance(failure, dict) and (
+        failure.get("code") == "unsupported_archive_schema" or failure.get("error") == "unsupported archive layout"
+    )
+
+
 def encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -258,7 +264,11 @@ class Bridge:
         except (OSError, subprocess.TimeoutExpired) as error:
             raise DeliveryError(f"The standalone NAOME Protocol CLI at {executable} is unavailable or timed out.") from error
         if result.returncode:
-            if result.stderr.strip() == b"Error: unsupported archive layout":
+            try:
+                failure = json.loads(result.stderr)
+            except ValueError:
+                failure = None
+            if unsupported_archive(failure) or result.stderr.strip() == b"Error: unsupported archive layout":
                 raise UnsupportedArchiveLayout()
             if b"unexpected argument '--db'" in result.stderr:
                 raise DeliveryError(wrong_cli(executable))
