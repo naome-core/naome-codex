@@ -6,7 +6,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from integration import NAO, call, cli, initialize, invoke, prompt, value
+from integration import NAO, call, cli, initialize, instrument_cli, invoke, prompt, value
 
 
 def link(role, target, **kwargs):
@@ -109,7 +109,8 @@ def main():
         graph = inspect(q, "question")
         ids = {item["record_id"] for item in graph["records"]}
         assert {q, plan, event, source, measured, outside, claim, notice} <= ids, graph
-        assert graph["limited_coverage"] and foreign_claim not in json.dumps(graph)
+        assert graph["limited_coverage"] and "scope_filtered" in graph["coverage_reasons"]
+        assert foreign_claim not in json.dumps(graph)
         impact = inspect(notice, "impact")
         assert impact["advisory"] and measured in impact["by_kind"]["occurrence"] and claim in impact["by_kind"]["claim"]
         assert outside in impact["outside_scope"]["occurrence"] and foreign_claim not in json.dumps(impact)
@@ -142,5 +143,82 @@ def main():
         print("PASS: typed research, background hook context, measurements, claims, correction impact, scope and replay.")
 
 
+def predecessor_tasks():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        lab, work, cfg = (root / name for name in ("lab", "work", "config.json"))
+        initialize(lab)
+        work.mkdir()
+        document = root / "record.json"
+
+        def put(kind, title, fields, inputs=(), scope="study"):
+            document.write_text(json.dumps({"kind": kind, "subject": title, "scope": scope,
+                                            "fields": fields, "inputs": inputs}), encoding="utf-8")
+            return cli(lab, "put", document)
+
+        question = put("question", "When did the bridge open?", {})
+        claim = put("claim", "Opening date", {"predicate": "historical-attribution"}, [link("question", question)])
+        profile = put("profile", "Archive dating", {
+            "predicate": "historical-attribution", "polarity": "pro", "reviewer_role": "archivist",
+            "criteria": {"dating": "Check the date"},
+        }, scope="reviewed-warrant")
+        policy = put("policy", "Assessment rules", {"keys": {}, "acquisition_basis": "admitted-custody",
+                     "source_required_for": ["historical-attribution"]},
+                     [link("warrant-profile", profile)], scope="research-policy")
+        argument = put("argument", "Opening date", {"method": "reviewed-warrant"},
+                       [link("claim", claim), link("warrant-profile", profile)])
+        first_head = cli(lab, "snapshot", "Before reassessment")
+        document.write_text(json.dumps({"target": claim, "policy": policy, "arguments": [argument], "budget": 32}))
+        prior = cli(lab, "assess", first_head, document)
+        task = {"code": "review-criterion", "message": "missing review for dating", "argument": argument}
+        assert any(t["key"]["code"] == task["code"] and t["message"] == task["message"]
+                   for t in prior["receipt"]["open_tasks"]), prior
+        old_pin = cli(lab, "snapshot", "Prior assessment only")
+        for i in range(32):
+            put("occurrence", f"Other evidence {i}", {"number": i})
+        reassessment_head = cli(lab, "snapshot", "Broader evidence")
+        successor = cli(lab, "reassess", prior["id"], "--head", reassessment_head)
+        assert any(t["message"] == task["message"] for t in successor["carried_open_tasks"]), successor
+        assert all(t["message"] != task["message"] for t in successor["receipt"]["open_tasks"]), successor
+        pin = cli(lab, "snapshot", "Both assessments")
+        settings = {"nao": str(NAO), "projects": {"study": {"workspace": str(work), "lab": str(lab), "search_head": pin}}}
+        env = dict(os.environ, NAOME_CODEX_CONFIG=str(cfg), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
+
+        def configure():
+            cfg.write_text(json.dumps(settings), encoding="utf-8")
+
+        configure()
+        token, _ = prompt(env, work, "reassessment", "question")
+        args = {"binding_token": token, "record_id": question, "view": "question"}
+        graph = value(env, "inspect_research", **args)
+        rows = {row["record_id"]: row for row in graph["records"]}
+        assert "carried_open_tasks" not in rows[prior["id"]]
+        assert rows[successor["id"]]["reassessed_from"] == prior["id"]
+        assert task in rows[successor["id"]]["carried_open_tasks"]
+        assert task["message"] not in rows[successor["id"]].get("open_checks", [])
+        assert profile not in json.dumps(graph)
+        shown = call(env, "show_research", **args)
+        assert not shown["isError"] and shown["structuredContent"] == graph
+
+        settings["projects"]["study"]["search_head"] = old_pin
+        configure()
+        assert successor["id"] not in json.dumps(value(env, "inspect_research", **args))
+
+        # Bound only the native question walk. The live CLI still reads the approved snapshot.
+        bounded = instrument_cli(root / "bounded.py", "import sys\n"
+            "if sys.argv[3:4] == ['question']:\n"
+            "    sys.argv[sys.argv.index('--budget') + 1] = '1'\n")
+        settings["nao"] = str(bounded)
+        # Multiple candidates at the question make a budget of one incomplete.
+        put("plan", "Second plan", {}, [link("question", question)])
+        put("plan", "Third plan", {}, [link("question", question)])
+        settings["projects"]["study"]["search_head"] = cli(lab, "snapshot", "More question candidates")
+        configure()
+        partial = value(env, "inspect_research", **args)
+        assert partial["limited_coverage"] and "candidate_budget" in partial["coverage_reasons"], partial
+        print("PASS: native question coverage causes and carried predecessor tasks survive the scoped MCP and card views.")
+
+
 if __name__ == "__main__":
     main()
+    predecessor_tasks()

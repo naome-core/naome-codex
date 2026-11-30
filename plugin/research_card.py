@@ -6,8 +6,8 @@ from pathlib import Path
 
 from bridge import ID
 
-URI = "ui://naome/research-card-v3.html"
-LEGACY_URIS = ("ui://naome/research-card-v1.html", "ui://naome/research-card-v2.html")
+URI = "ui://naome/research-card-v4.html"
+LEGACY_URIS = ("ui://naome/research-card-v1.html", "ui://naome/research-card-v2.html", "ui://naome/research-card-v3.html")
 MIME_TYPE = "text/html;profile=mcp-app"
 DETAILS_KEY = "naome/research-block"
 RECENT_DETAILS_KEY = "naome/research-details"

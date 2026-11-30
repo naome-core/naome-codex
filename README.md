@@ -1,19 +1,19 @@
 # NAOME Codex
 
-NAOME Codex creates research projects and records, searches, and displays evidence in local NAOME Protocol archives. It uses Python 3.9 or later on macOS (Apple silicon), Windows x64 or Linux x86-64 and the standalone [`nao` v0.1.10 CLI](https://github.com/naome-core/naome-protocol/releases/tag/v0.1.10).
+NAOME Codex creates research projects and records, searches, and displays evidence in local NAOME Protocol archives. It uses Python 3.9 or later on macOS (Apple silicon), Windows x64 or Linux x86-64 and the standalone [`nao` v0.1.11 CLI](https://github.com/naome-core/naome-protocol/releases/tag/v0.1.11).
 
 Hooks and the MCP server both launch `python3` from the Codex process PATH.
 
 ## Windows setup
 
 1. Install Git for Windows and Python 3.9 or later. The plugin launches `python3` from PATH. In PowerShell, verify that `python3 --version` starts the interpreter. The Python Install Manager provides this command through its app execution aliases. Restart Codex after changing PATH or aliases.
-2. Download the **Windows x86-64 MSVC** ZIP and its SHA-256 file from the [Protocol v0.1.10 release](https://github.com/naome-core/naome-protocol/releases/tag/v0.1.10). Verify the ZIP with `Get-FileHash`, extract it, and put the directory containing `nao.exe` on PATH or set its absolute path as `nao` in the configuration.
+2. Download the **Windows x86-64 MSVC** ZIP and its SHA-256 file from the [Protocol v0.1.11 release](https://github.com/naome-core/naome-protocol/releases/tag/v0.1.11). Verify the ZIP with `Get-FileHash`, extract it, and put the directory containing `nao.exe` on PATH or set its absolute path as `nao` in the configuration.
 3. Add this checkout as a marketplace, install the plugin and approve the hooks as described below. In PowerShell use a Windows path, for example `codex plugin marketplace add "C:\Research\naome-codex"`.
 4. Ask Naome to create a project or enroll an existing workspace. Windows stores configuration, the journal and managed archives under `%LOCALAPPDATA%\NAOME Codex`. To enroll manually, create `config.json` there using absolute paths such as `C:/Research/work` and `C:/Research/lab`. Managed workspaces default to `NAOME Projects` under the user's Documents directory.
 
 ## Linux setup
 
-Install Git, a Python 3.9+ interpreter available as `python3`, and the x86-64 GNU/Linux Protocol CLI. Verify the archive against the SHA-256 file in the [v0.1.10 release](https://github.com/naome-core/naome-protocol/releases/tag/v0.1.10) and put the extracted `nao` on PATH. Install the local marketplace and approve the hooks in Codex.
+Install Git, a Python 3.9+ interpreter available as `python3`, and the x86-64 GNU/Linux Protocol CLI. Verify the archive against the SHA-256 file in the [v0.1.11 release](https://github.com/naome-core/naome-protocol/releases/tag/v0.1.11) and put the extracted `nao` on PATH. Install the local marketplace and approve the hooks in Codex.
 
 Linux keeps `config.json` in `$XDG_CONFIG_HOME/naome-codex`, the journal in `$XDG_STATE_HOME/naome-codex`, and managed archives in `$XDG_DATA_HOME/naome-codex/Archives`. The default base directories are `~/.config`, `~/.local/state`, and `~/.local/share`. If only a pre-release Linux config exists under `~/Library/Application Support/NAOME Codex`, the plugin continues using that installation.
 
@@ -50,9 +50,9 @@ Ask Naome to create a project with a short name such as `calibration-study`. The
 
 ### Upgrade existing projects
 
-Protocol v0.1.10 changes the SQLite layout and record encoding. Keep the old archive at its original path with its matching executable and search snapshot. Before switching, check `research_status` in chats with outstanding writes and flush those entries with the old CLI. The plugin retains their original destinations in the journal. See the [Protocol upgrade notes](https://github.com/naome-core/naome-protocol/releases/tag/v0.1.10).
+Protocol v0.1.11 requires a fresh SQLite archive. Keep the old archive at its original path with its matching executable and search snapshot. Before switching, check `research_status` in chats with outstanding writes and flush those entries with the old CLI. The plugin retains their original destinations in the journal. See the [Protocol upgrade notes](https://github.com/naome-core/naome-protocol/releases/tag/v0.1.11).
 
-1. Install the v0.1.10 binary at a separate path. Create a new lab directory and run `/path/to/nao-v0.1.10 --db /path/to/new-lab/archive.sqlite init`.
+1. Install the v0.1.11 binary at a separate path. Create a new lab directory and run `/path/to/nao-v0.1.11 --db /path/to/new-lab/archive.sqlite init`.
 2. Keep the workspace, project scope and journal. Enroll the new lab with its own binary as shown below and make it the default for new work. Keep the previous directory enrolled with its matching CLI for historical searches and retries. In chats with a remembered lab, select the new lab before recording and use `remember: true` to keep that selection.
 3. To enable search, create and approve a snapshot of the new archive and configure its `search_head`. Keep any previous head with its original lab. Confirmed Codex receipts remain available through `lookup_research` for an enrolled historical lab. Use its matching CLI to inspect the original evidence.
 
@@ -66,10 +66,10 @@ Some v0.1.9 archives map an earlier snapshot ID to a new ID for the same invento
   "default_lab": "current",
   "labs": {
     "current": {
-      "archive": {"directory": "/absolute/path/to/new-lab", "nao": "/absolute/path/to/nao-v0.1.10"}
+      "archive": {"directory": "/absolute/path/to/new-lab", "nao": "/absolute/path/to/nao-v0.1.11"}
     },
     "historical": {
-      "archive": {"directory": "/absolute/path/to/old-lab", "nao": "/absolute/path/to/nao-v0.1.9"}
+      "archive": {"directory": "/absolute/path/to/old-lab", "nao": "/absolute/path/to/nao-v0.1.10"}
     }
   }
 }
@@ -96,15 +96,15 @@ To record in a particular lab, ask Codex to call `select_lab` before recording e
 
 ## Read and search records
 
-Use `lookup_research` without a query to read confirmed Codex research receipts from the selected lab, including earlier chats. It works without a search snapshot and includes acquired measurements. Routine hook receipts and pending writes are omitted. The default gives record IDs, titles, short summaries, measured values and claim reviews. Set `detail: "full"` for source lists and links, or `display: true` for a card.
+Use `lookup_research` without a query to read confirmed Codex research receipts from the selected lab, including earlier chats. It works without a search snapshot and includes acquired measurements. Routine hook receipts and pending writes are omitted. The default gives record IDs, titles, short summaries, measured values and claim reviews. Set `detail: "full"` for source lists and links. Use `show_research` for a card.
 
 For snapshot search, set `search_head` beside the single `lab` path or on the relevant entry in `labs`. Use an inventory whose records and dependencies may be indexed locally for that project. To include newer evidence, review and approve a newer snapshot. The plugin uses the configured snapshot and verifies each returned link in the same snapshot and scope.
 
 Search defaults to the project's archive scope. If an approved snapshot contains study records filed under a different Protocol scope, set `search_scope` next to that lab's `search_head` to the exact scope to read. This sets the search scope for both exact IDs and text queries. Codex continues to record new evidence under the project's archive scope.
 
-Supply a `query` to `lookup_research` to search, and set `display: true` to show matches in a card. Search uses a question, keywords, or a complete Record ID and reports incomplete index coverage even when the current result is empty. Changing the approved snapshot reuses the native worker. Each request carries its own snapshot and scope. The plugin checks the configuration again before returning results.
+Supply a `query` to `lookup_research` for a background search or to `show_research` to display the matches. Search uses a question, keywords, or a complete Record ID and reports incomplete index coverage even when the current result is empty. Changing the approved snapshot reuses the native worker. Each request carries its own snapshot and scope. The plugin checks the configuration again before returning results.
 
-Exact IDs and keyword search work without a model. For hybrid or semantic search, configure a local EmbeddingGemma 2 checkpoint and a Python environment with the [Protocol search dependencies](https://github.com/naome-core/naome-protocol/blob/v0.1.10/requirements-search.txt).
+Exact IDs and keyword search work without a model. For hybrid or semantic search, configure a local EmbeddingGemma 2 checkpoint and a Python environment with the [Protocol search dependencies](https://github.com/naome-core/naome-protocol/blob/v0.1.11/requirements-search.txt).
 
 ```json
 {
@@ -120,7 +120,7 @@ Exact IDs and keyword search work without a model. For hybrid or semantic search
 - The recorder binds each tool call to the question and plan active at invocation. It stores tool completion metadata and turn interruptions or stops. It records identities, content digests, and available machine status. A successful routine event with an explicit success status is archived silently. Retrieve it with `inspect_research(tool_call_id=…)` in the same chat and lab. Events during a research question, events with a failed or unknown status, and queued writes return hook context. Text-only Bash output has an unknown execution status. A tool start without a matching completion appears in `research_status` for that turn. Full prompts, raw tool bodies and transcripts stay outside automatic capture.
 - During authorized research, Codex captures questions, methods, hypotheses, observations, measurements, claims, results, limitations and corrections in the background. Records are written with `nao put` and acknowledged in the local journal. If the CLI cannot acknowledge a record, the journal retains it for retry.
 - A single result appears as a detailed card. Multiple results appear as a compact list with up to three rows initially. Expand the list for all rows and select **more** on a record for the ID and available details.
-- Use `capture_research` for quiet writes and pass `display: true` to show a card for the same record. The server advertises one write schema. Existing clients can still call the older `record_research` alias. Use `research_status` to see outstanding work and `retry_research_delivery` to retry it locally.
+- Use `capture_research` for quiet writes. To display a confirmed write, pass its receipt ID as `record_id` to `show_research`. The server advertises one write schema. Existing clients can still call the older `record_research` alias. Use `research_status` to see outstanding work and `retry_research_delivery` to retry it locally.
 - The repository contains synthetic integration fixtures. User archives, configuration, and the journal remain on the local machine.
 
 ### Acquire a measurement
@@ -137,7 +137,7 @@ For example, pass `measurement: {"quantity":"temperature","value":21.5,"unit":"d
 
 For an exact source correction, supply one `source-version` and one distinct `evidence` link. Optional coverage describes which part of the source changed, for example `{"profile":"table-rows","selector":{"ranges":[[10,15]],"columns":["temperature"]}}`. Attach the same type of coverage to a dependent record's `source-input` link to describe what it used. Protocol stores a native notice and can distinguish affected, uncertain and disjoint uses.
 
-Use `inspect_research` with a receipt or tool call ID for a short record summary. A measurement includes its units and provenance. A claim includes its standing and any correction notices. Use `view: "record"` for the full fields, inputs and direct dependents. For a record written by another Protocol client, `view: "record"` returns its fields and visible input links from the approved snapshot and scope, with their provenance. The `question` view reads the native question graph at the approved snapshot. The `impact` view returns its advisory correction report. Both filter results to the selected scope and flag partial coverage. A previously approved snapshot retains the earlier view. Use `live_impact` to find confirmed Codex claims affected by a local notice or a notice in the approved snapshot. Reading a claim also shows its live review. An explicit `replacement-reading` on a whole-reading correction triggers a check against the replacement. Missing evidence, conflicting replacements, unknown scope and incomplete traversal can leave a claim open. A bounded review lists its coverage. Scope-limited native search views retain their pinned history.
+Use `inspect_research` with a receipt or tool call ID for a short record summary. A measurement includes its units and provenance. A claim includes its standing and any correction notices. Use `view: "record"` for the full fields, inputs and direct dependents. For a record written by another Protocol client, `view: "record"` returns its fields and visible input links from the approved snapshot and scope, with their provenance. The `question` view reads the native question graph at the approved snapshot. It includes reasons for partial coverage and tasks carried over from a visible prior assessment. Use `show_research(record_id=…, view="question")` for an inline card. The `impact` view returns its advisory correction report. Both filter results to the selected scope and flag partial coverage. A previously approved snapshot retains the earlier view. Use `live_impact` to find confirmed Codex claims affected by a local notice or a notice in the approved snapshot. Reading a claim also shows its live review. An explicit `replacement-reading` on a whole-reading correction triggers a check against the replacement. Missing evidence, conflicting replacements, unknown scope and incomplete traversal can leave a claim open. A bounded review lists its coverage. Scope-limited native search views retain their pinned history.
 
 For paired positions, a claim with `assertion: {"difference_above": 10, "unit": "tokens"}` checks whether the final minus initial position exceeds ten tokens. It binds the proposition to the subject, gauge, mode and event. The initial measured occurrence is linked with qualifier `initial-reading`. Each native `recorded-difference` argument binds its exact reading. The plugin uses a bounded local arithmetic policy, deposits an assessment and requires a matching replay. A replacement can yield a linked successor receipt with a different standing. `assess_research` can rerun verification. The policy tests the recorded arithmetic. Verifying source acquisition, identity and scientific interpretation remains the researcher's responsibility. Live reviews combine confirmed Codex evidence with readable notices and their native impact at the approved snapshot. The response identifies the snapshot and scope, or reports a journal-only basis when no pin is configured. The question view reconstructs the review at its pinned horizon. A correction to the justification for a replacement reopens the claim. Unreadable inputs and bounded scans can leave the current standing open. After a correction, the plugin persists the claim work before processing up to 16 candidates. Hooks and explicit retries continue the remaining work in the original chat and lab. Operator-approved search pins and signing remain under operator control.
 

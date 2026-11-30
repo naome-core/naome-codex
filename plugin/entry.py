@@ -36,6 +36,11 @@ READ_TARGET = {
 }
 SEARCH_QUERY = {"type": "string", "maxLength": QUERY_LIMIT,
                 "description": "A question, keywords, or a complete record ID."}
+LOOKUP_FIELDS = {
+    **TOKENS, **READ_TARGET, "query": SEARCH_QUERY, "mode": {"type": "string", "enum": list(MODES)},
+    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_HITS,
+              "description": "Maximum results. Defaults to one for recent records or five for snapshot search."},
+}
 DETAIL = {"enum": ["compact", "full"], "default": "compact"}
 RECORD_FIELDS = {
     "detail": DETAIL,
@@ -82,20 +87,21 @@ TOOLS = [
     tool("resume_research", "Use a confirmed question and optionally its plan from this chat and lab for this turn.",
          {**TOKENS, "question": {"type": "string"}, "plan": {"type": "string"}},
          ["binding_token", "question"], annotations=RECORD_ANNOTATIONS),
-    tool("lookup_research", "Read recent receipts or search an approved snapshot. Set display for a card. Exact IDs need no model.",
-         {
-             **TOKENS, **READ_TARGET, "detail": DETAIL, "query": SEARCH_QUERY, "mode": {"type": "string", "enum": list(MODES)},
-             "display": {"type": "boolean", "default": False},
-             "limit": {"type": "integer", "minimum": 1, "maximum": MAX_HITS,
-                       "description": "Maximum results. Defaults to one for recent records or five for snapshot search."},
-         }, ["binding_token"], _meta=TOOL_META, annotations=READ_ONLY),
-    tool("inspect_research", "Read a summary or use view=record for full provenance. Question and impact use the approved snapshot.",
+    tool("lookup_research", "Read recent receipts or search an approved snapshot. Exact IDs need no model.",
+         {**LOOKUP_FIELDS, "detail": DETAIL, "display": {"type": "boolean", "default": False}},
+         ["binding_token"], annotations=READ_ONLY),
+    tool("show_research", "Display an inline research card. Browse recent receipts, search with query, "
+         "or pass record_id and optionally view=question.",
+         {**LOOKUP_FIELDS, "record_id": {"type": "string"}, "view": {"enum": ["record", "question"]}},
+         ["binding_token"], _meta=TOOL_META, annotations=READ_ONLY),
+    tool("inspect_research", "Read a summary or use view=record for provenance. The approved snapshot's question view "
+         "includes coverage reasons and open tasks from earlier assessments.",
          {**TOKENS, **READ_TARGET, "record_id": {"type": "string"},
           "tool_call_id": {"type": "string", "description": "Tool event in this chat and lab."},
           "view": {"enum": ["summary", "record", "question", "impact", "live_impact"], "default": "summary"}},
          ["binding_token"], annotations=READ_ONLY),
-    tool("capture_research", "Record research quietly. Set display for a card. File measurements and checked claims generate their own text.",
-         RECORD_FIELDS, RECORD_REQUIRED, _meta=TOOL_META, annotations=RECORD_ANNOTATIONS),
+    tool("capture_research", "Record research quietly. File measurements and checked claims generate their own text.",
+         RECORD_FIELDS, RECORD_REQUIRED, annotations=RECORD_ANNOTATIONS),
     tool("assess_research", "Recheck a confirmed claim and replay a native receipt for supported measurement profiles.",
          {**TOKENS, "record_id": {"type": "string"}}, ["binding_token", "record_id"], annotations=RECORD_ANNOTATIONS),
     tool("retry_research_delivery", "Retry this chat's pending local archive writes.",
@@ -108,6 +114,29 @@ def tool_result(receipt, *, card=False):
     if card:
         result["structuredContent"] = receipt
     return result
+
+
+def show_record(bridge, binding, arguments, search):
+    view = arguments.get("view", "record")
+    if view not in ("record", "question") or "record_id" not in arguments:
+        raise ValueError("Provide a record ID and use view=record or view=question.")
+    record = inspect_research(bridge, binding, {**arguments, "view": view}, search)
+    if view == "question":
+        return tool_result(record, card=True)
+    fields = record["fields"]
+    summary = fields.get("summary") or fields.get("statement")
+    sources = fields.get("sources")
+    category = fields.get("category")
+    details = {name: record[name] for name in ("inputs", "linked_records", "measurement", "coverage", "review")
+               if name in record}
+    reply = tool_result(record_view(record))
+    reply.update(card_data({**record, "local_record": record["record_id"]},
+                           category if isinstance(category, str) else record["kind"], record["title"],
+                           {"summary": summary if isinstance(summary, str) else "",
+                            "sources": [source for source in sources if isinstance(source, str)]
+                            if isinstance(sources, list) else []},
+                           details))
+    return reply
 
 
 def do_tool(name, arguments, search):
@@ -125,7 +154,10 @@ def do_tool(name, arguments, search):
         )
     if name == "resume_research":
         return tool_result(resume_study(bridge, binding, arguments))
-    agent_tool = name in {"lookup_research", "capture_research"}
+    show = name == "show_research"
+    if show and ("record_id" in arguments or "view" in arguments):
+        return show_record(bridge, binding, arguments, search)
+    agent_tool = name in {"lookup_research", "capture_research", "show_research"}
     compact = agent_tool
     if agent_tool:
         arguments = dict(arguments)
@@ -134,10 +166,11 @@ def do_tool(name, arguments, search):
             raise ValueError("Use compact or full detail.")
         compact = detail == "compact"
     display = name != "capture_research"
-    if name == "lookup_research":
-        display = arguments.pop("display", False)
-        if type(display) is not bool:
-            raise ValueError("display must be a boolean.")
+    if name in {"lookup_research", "show_research"}:
+        if not show:
+            display = arguments.pop("display", False)
+            if type(display) is not bool:
+                raise ValueError("display must be a boolean.")
         name = "search_research" if "query" in arguments else "list_recent_research"
     elif name == "capture_research":
         name = "record_research"
@@ -171,7 +204,7 @@ def do_tool(name, arguments, search):
         if not display:
             return tool_result(recent_view(receipt) if compact else receipt)
         records, details = recent_card_data(receipt["records"])
-        reply = tool_result({**receipt, "records": records}, card=bool(records))
+        reply = tool_result({**receipt, "records": records}, card=show or bool(records))
         if agent_tool:
             reply["content"] = tool_result(recent_view(receipt) if compact else receipt)["content"]
         if details:
@@ -180,7 +213,7 @@ def do_tool(name, arguments, search):
     if name == "search_research":
         result = search_research(bridge, bridge.read_destination(binding, arguments), arguments, search)
         reply = tool_result(search_view(result) if compact else result)
-        if display and (result["hits"] or result["coverage"] != "complete"):
+        if show or (display and (result["hits"] or result["coverage"] != "complete")):
             reply["structuredContent"] = result
         return reply
     if name == "inspect_research":
@@ -301,7 +334,7 @@ def context_output(binding, progress, projects):
         "For authorized R&D, follow naome-lab-research. Quietly capture question, method, measurements and "
         "evidence-linked claims as work progresses. Honor workspace recording permissions. On denial, continue "
         "without retrying the write. Routine work uses automatic hooks. Use lookup_research for analysis and "
-        "set display for requested cards."
+        "use show_research for requested cards."
     )
     if progress["chat_pending_local"]:
         context += (f" Selected lab pending: {progress['pending_local']}. "
@@ -428,7 +461,10 @@ def dispatch(request, search):
             message = str(error) if isinstance(error, (ValueError, DeliveryError)) else (
                 "The local NAOME research bridge could not process the request."
             )
-            return {"content": [{"type": "text", "text": message}], "isError": True}
+            result = {"content": [{"type": "text", "text": message}], "isError": True}
+            if details.get("name") == "show_research":
+                result["structuredContent"] = {"display_error": True}
+            return result
     return None
 
 

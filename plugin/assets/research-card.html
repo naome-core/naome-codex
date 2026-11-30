@@ -17,10 +17,10 @@
     <img class="naome-card-logo" src="__NAOME_CARD_LOGO__" alt="" width="18" height="18">
     <p id="collection-scope"></p>
   </header>
+  <p id="notice" class="naome-search-notice" hidden></p>
   <div id="records" class="naome-record-list"></div>
   <button id="collection-toggle" class="naome-card-toggle" type="button"
           aria-controls="records" aria-expanded="false" hidden></button>
-  <p id="notice" class="naome-search-notice" hidden></p>
 </section>
 <template id="record-template">
   <article class="naome-card">
@@ -55,25 +55,48 @@
         title: 'Naome research records', details: 'Research record details', record: 'Research record',
         show: 'more', hide: 'less', limited: 'Search coverage is limited.',
         indexing: 'The search index is still being built. More results may become available.',
+        empty: 'No research records found.', failed: 'The research view could not be opened.',
+        questionLimited: 'Question view is incomplete.',
+        reasons: {
+          candidate_budget: 'Candidate scan limit reached.', record_budget: 'Record scan limit reached.',
+          dependency_budget: 'Dependency scan limit reached.', byte_budget: 'Read size limit reached.',
+          unavailable_record: 'Some records were unavailable.', unavailable_input: 'Some linked inputs were unavailable.',
+          scope_filtered: 'Records outside the selected scope were omitted.', display_limit: 'Record display limit reached.',
+          linked_records_omitted: 'Some links lead outside the displayed records.',
+          predecessor_omitted: 'Some prior tasks could not be shown because their assessment is outside the view.',
+          task_limit: 'Task display limit reached.', claim_review_incomplete: 'Some claim reviews are incomplete.',
+        },
         showAll: count => 'Show all ' + count, showFewer: 'Show fewer',
         fields: { review: 'Claim review', measurement: 'Measurement', coverage: 'Affected extent', summary: 'Summary', excerpt: 'Search excerpt', sources: 'Sources', links: 'Linked records',
           recordId: 'Record ID', lab: 'Lab', snapshot: 'Search snapshot', location: 'Match location',
-          capturedAt: 'Captured' },
+          capturedAt: 'Captured', carriedTasks: 'Open tasks from the previous assessment', predecessor: 'Previous assessment' },
         categories: { measurement: 'Measurement', notice: 'Correction notice', question: 'Question', hypothesis: 'Hypothesis', method: 'Method',
           observation: 'Observation', result: 'Result', limitation: 'Limitation', correction: 'Correction',
-          claim: 'Claim', plan: 'Plan', occurrence: 'Occurrence', derivation: 'Derivation' }
+          claim: 'Claim', plan: 'Plan', occurrence: 'Occurrence', derivation: 'Derivation', assessment: 'Assessment' }
       },
       de: {
         title: 'Naome-Forschungseinträge', details: 'Details zum Forschungseintrag', record: 'Forschungseintrag',
         show: 'mehr', hide: 'weniger', limited: 'Die Suche deckt nur einen Teil der Daten ab.',
         indexing: 'Der Suchindex wird noch aufgebaut. Weitere Treffer können hinzukommen.',
+        empty: 'Keine Forschungseinträge gefunden.', failed: 'Die Forschungsansicht konnte nicht geöffnet werden.',
+        questionLimited: 'Die Frageansicht ist unvollständig.',
+        reasons: {
+          candidate_budget: 'Scanlimit für Kandidaten erreicht.', record_budget: 'Scanlimit für Einträge erreicht.',
+          dependency_budget: 'Scanlimit für Abhängigkeiten erreicht.', byte_budget: 'Lesegrößenlimit erreicht.',
+          unavailable_record: 'Einige Einträge waren nicht verfügbar.',
+          unavailable_input: 'Einige verknüpfte Eingaben waren nicht verfügbar.',
+          scope_filtered: 'Einträge außerhalb des gewählten Geltungsbereichs wurden ausgelassen.',
+          display_limit: 'Anzeigelimit für Einträge erreicht.', linked_records_omitted: 'Einige Links führen aus der Ansicht heraus.',
+          predecessor_omitted: 'Einige frühere Aufgaben fehlen, weil ihre Bewertung außerhalb der Ansicht liegt.',
+          task_limit: 'Anzeigelimit für Aufgaben erreicht.', claim_review_incomplete: 'Einige Claim-Prüfungen sind unvollständig.',
+        },
         showAll: count => 'Alle ' + count + ' anzeigen', showFewer: 'Weniger anzeigen',
         fields: { review: 'Prüfstatus', measurement: 'Messung', coverage: 'Geltungsbereich', summary: 'Zusammenfassung', excerpt: 'Suchauszug', sources: 'Quellen', links: 'Verknüpfte Einträge',
           recordId: 'Eintrags-ID', lab: 'Labor', snapshot: 'Such-Snapshot', location: 'Fundstelle',
-          capturedAt: 'Erfasst' },
+          capturedAt: 'Erfasst', carriedTasks: 'Offene Aufgaben aus der vorherigen Bewertung', predecessor: 'Vorherige Bewertung' },
         categories: { measurement: 'Messung', notice: 'Korrekturhinweis', question: 'Frage', hypothesis: 'Hypothese', method: 'Methode',
           observation: 'Beobachtung', result: 'Ergebnis', limitation: 'Einschränkung', correction: 'Korrektur',
-          claim: 'Behauptung', plan: 'Plan', occurrence: 'Ereignis', derivation: 'Ableitung' }
+          claim: 'Behauptung', plan: 'Plan', occurrence: 'Ereignis', derivation: 'Ableitung', assessment: 'Bewertung' }
       }
     };
     let labels = translations.en;
@@ -82,6 +105,7 @@
     let cards = [];
     let showAll = false;
     let coverage;
+    let questionReasons = [];
     let ready = false;
     let lastHeight;
     const send = (message) => window.parent.postMessage({ jsonrpc: '2.0', ...message }, '*');
@@ -114,6 +138,18 @@
     function recordEntries(result) {
       const data = result?.structuredContent;
       if (result?.isError || typeof data?.lab !== 'string') return [];
+      if (data.view === 'question' && Array.isArray(data.records)) {
+        return data.records.filter(record => isId(record?.record_id) && typeof record.title === 'string').map(record => {
+          const carriedTasks = Array.isArray(record.carried_open_tasks)
+            ? record.carried_open_tasks.map(task => task?.message).filter(message => typeof message === 'string') : [];
+          return { recordId: record.record_id, title: record.title, category: record.kind, project: data.project, lab: data.lab,
+            priority: record.record_id === data.record_id ? 0 : carriedTasks.length ? 1 : 2,
+            expanded: carriedTasks.length > 0,
+            fields: { carriedTasks, predecessor: isId(record.reassessed_from) ? record.reassessed_from : null,
+              review: record.review?.state ?? record.reported_standing, summary: record.text,
+              links: linkLabels(record.inputs, []), snapshot: data.head } };
+        }).sort((a, b) => a.priority - b.priority);
+      }
       if (data.source === 'codex_archive_receipts' && Array.isArray(data.records)) {
         const details = result?._meta?.['naome/research-details'];
         const legacySummaries = result?._meta?.['naome/research-summaries'];
@@ -159,7 +195,7 @@
           return item;
         }));
         content.append(list);
-      } else if (name === 'recordId' || name === 'snapshot') {
+      } else if (name === 'recordId' || name === 'snapshot' || name === 'predecessor') {
         const code = document.createElement('code');
         code.textContent = value;
         content.append(code);
@@ -200,6 +236,8 @@
       details.id = 'record-details-' + index;
       element.setAttribute('aria-labelledby', heading.id);
       toggle.setAttribute('aria-controls', details.id);
+      details.hidden = !entry.expanded;
+      toggle.setAttribute('aria-expanded', String(!details.hidden));
       preview.textContent = entry.preview ?? '';
       preview.hidden = compact || !entry.preview;
       const card = { entry, compact, element, heading, context, toggle, details };
@@ -248,8 +286,12 @@
     }
 
     function updateNotice() {
-      notice.textContent = coverage === 'index_incomplete' ? labels.indexing : labels.limited;
-      notice.hidden = coverage !== 'index_incomplete' && coverage !== 'limited';
+      const message = {
+        index_incomplete: labels.indexing, limited: labels.limited, failed: labels.failed, empty: labels.empty,
+        question: [labels.questionLimited, ...questionReasons.map(reason => labels.reasons[reason]).filter(Boolean)].join(' '),
+      }[coverage];
+      notice.textContent = message ?? '';
+      notice.hidden = !message;
     }
 
     function updateCollection() {
@@ -279,12 +321,17 @@
       cards = entries.map((entry, index) => makeCard(entry, index, entries.length > 1));
       records.replaceChildren(...cards.map(card => card.element));
       updateCollection();
-      const data = result?.isError ? undefined : result?.structuredContent;
+      const data = result?.structuredContent;
       coverage = Array.isArray(data?.hits) ? data.coverage : undefined;
+      questionReasons = isTextList(data?.coverage_reasons) ? data.coverage_reasons : [];
+      if (data?.view === 'question' && data.limited_coverage) coverage = 'question';
+      if (result?.isError) coverage = data?.display_error ? 'failed' : undefined;
       if (cards.length && Array.isArray(data?.hits) && coverage === undefined &&
           [data.limited_coverage, data.vector_budget_exhausted, data.query_limited].includes(true)) {
         coverage = 'limited';
       }
+      if (!result?.isError && cards.length === 0 && (Array.isArray(data?.hits) || Array.isArray(data?.records)) &&
+          coverage !== 'index_incomplete' && coverage !== 'limited' && coverage !== 'question') coverage = 'empty';
       updateNotice();
       results.hidden = cards.length === 0 && notice.hidden;
       reportSize();

@@ -9,7 +9,7 @@ from concurrent.futures import Future, TimeoutError as ResponseTimeout
 from threading import Thread
 from pathlib import Path
 
-from bridge import Bridge, DeliveryError, ID, UnsupportedArchiveLayout, archive_command, encode, wrong_cli
+from bridge import Bridge, DeliveryError, ID, UnsupportedArchiveLayout, archive_command, encode, unsupported_archive, wrong_cli
 
 MODES = ("auto", "lexical", "semantic", "hybrid")
 QUERY_LIMIT = 1200
@@ -134,7 +134,7 @@ class SearchSession:
             response = json.loads(exchange(self.process, request, deadline))
             if not isinstance(response, dict):
                 raise ValueError("Invalid native search response.")
-            if response.get("error") == "unsupported archive layout":
+            if unsupported_archive(response):
                 raise UnsupportedArchiveLayout()
             if isinstance(response.get("error"), str):
                 raise DeliveryError("NAOME could not search the approved snapshot with the selected local runtime.")
