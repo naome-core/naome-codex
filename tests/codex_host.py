@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from threading import Timer
 
@@ -12,54 +13,69 @@ ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = "naome-codex@naome-local"
 
 
-def main(codex):
-    with tempfile.TemporaryDirectory(prefix="naome-host-") as scratch:
-        work = Path(scratch).resolve()
-        home = work / "Codex Home ü"
-        home.mkdir()
-        env = dict(os.environ, CODEX_HOME=str(home))
-        subprocess.run([codex, "plugin", "marketplace", "add", ROOT], cwd=work, env=env, check=True, timeout=30)
-        install = json.loads(subprocess.check_output([codex, "plugin", "add", "--json", PLUGIN],
-                             cwd=work, env=env, timeout=30, encoding="utf-8"))
-        package = Path(install["installedPath"])
-        version = json.loads((ROOT / "plugin/plugin.json").read_bytes())["version"]
-        assert install["version"] == version and home in package.parents, install
-        with subprocess.Popen([codex, "app-server", "--stdio"], cwd=work, env=env, stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, encoding="utf-8") as host:
-            def request(identifier, method, params):
-                host.stdin.write(json.dumps({"id": identifier, "method": method, "params": params}) + "\n")
-                host.stdin.flush()
-                for line in host.stdout:
-                    message = json.loads(line)
-                    if message.get("id") == identifier:
-                        assert "result" in message, message
-                        return message["result"]
-                raise RuntimeError(f"Codex exited before replying to {method}.")
+def verify(codex, work):
+    home = work / "Codex Home ü"
+    home.mkdir()
+    env = dict(os.environ, CODEX_HOME=str(home))
+    subprocess.run([codex, "plugin", "marketplace", "add", ROOT], cwd=work, env=env, check=True, timeout=30)
+    install = json.loads(subprocess.check_output([codex, "plugin", "add", "--json", PLUGIN],
+                         cwd=work, env=env, timeout=30, encoding="utf-8"))
+    package = Path(install["installedPath"])
+    version = json.loads((ROOT / "plugin/plugin.json").read_bytes())["version"]
+    assert install["version"] == version and home in package.parents, install
+    with subprocess.Popen([codex, "app-server", "--stdio"], cwd=work, env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, encoding="utf-8") as host:
+        def request(identifier, method, params):
+            host.stdin.write(json.dumps({"id": identifier, "method": method, "params": params}) + "\n")
+            host.stdin.flush()
+            for line in host.stdout:
+                message = json.loads(line)
+                if message.get("id") == identifier:
+                    assert "result" in message, message
+                    return message["result"]
+            raise RuntimeError(f"Codex exited before replying to {method}.")
 
-            watchdog = Timer(45, host.kill)
-            watchdog.start()
+        watchdog = Timer(45, host.kill)
+        watchdog.start()
+        try:
+            request(1, "initialize", {"clientInfo": {"name": "naome_host_test", "version": "1"},
+                                      "capabilities": {"experimentalApi": True}})
+            host.stdin.write('{"method":"initialized"}\n')
+            hooks = request(2, "hooks/list", {"cwds": [str(work)]})["data"][0]["hooks"]
+            actual = {h["eventName"]: h["command"] for h in hooks if h["pluginId"] == PLUGIN and h["enabled"]}
+            field = "commandWindows" if os.name == "nt" else "command"
+            declared = json.loads((package / "hooks/hooks.json").read_bytes())["hooks"]
+            assert actual == {k[:1].lower() + k[1:]: v[0]["hooks"][0][field] for k, v in declared.items()}, actual
+            server, = request(3, "mcpServerStatus/list", {"serverName": "naome"})["data"]
+            assert server["pluginId"] == PLUGIN and server["serverInfo"]["version"] == version, server
+            assert {"create_project", "lookup_research", "capture_research"} <= set(server["tools"]), server
+            print(f"PASS: Codex installed v{version}, selected {len(actual)} hooks and discovered "
+                  f'{len(server["tools"])} MCP tools.')
+        finally:
+            host.stdin.close()
             try:
-                request(1, "initialize", {"clientInfo": {"name": "naome_host_test", "version": "1"},
-                                          "capabilities": {"experimentalApi": True}})
-                host.stdin.write('{"method":"initialized"}\n')
-                hooks = request(2, "hooks/list", {"cwds": [str(work)]})["data"][0]["hooks"]
-                actual = {h["eventName"]: h["command"] for h in hooks if h["pluginId"] == PLUGIN and h["enabled"]}
-                field = "commandWindows" if os.name == "nt" else "command"
-                declared = json.loads((package / "hooks/hooks.json").read_bytes())["hooks"]
-                assert actual == {k[:1].lower() + k[1:]: v[0]["hooks"][0][field] for k, v in declared.items()}, actual
-                server, = request(3, "mcpServerStatus/list", {"serverName": "naome"})["data"]
-                assert server["pluginId"] == PLUGIN and server["serverInfo"]["version"] == version, server
-                assert {"create_project", "lookup_research", "capture_research"} <= set(server["tools"]), server
-                print(f"PASS: Codex installed v{version}, selected {len(actual)} hooks and discovered "
-                      f'{len(server["tools"])} MCP tools.')
+                host.wait(timeout=10)
             finally:
-                host.stdin.close()
-                try:
-                    host.wait(timeout=10)
-                finally:
-                    watchdog.cancel()
-                    if host.poll() is None:
-                        host.kill()
+                watchdog.cancel()
+                if host.poll() is None:
+                    host.kill()
+
+
+def main(codex):
+    scratch = tempfile.TemporaryDirectory(prefix="naome-host-")
+    try:
+        verify(codex, Path(scratch.name).resolve())
+    finally:
+        # The native Windows host can exit before its helpers release their directory handles.
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                scratch.cleanup()
+                break
+            except PermissionError:
+                if os.name != "nt" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.2)
 
 
 if __name__ == "__main__":
