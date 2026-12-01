@@ -90,6 +90,9 @@ def check(root):
     stop_id = tool("research_status")["local_record"]
     stop = tool("inspect_research", record_id=stop_id)
     assert stop["hook_event"] == "Stop" and stop["unmatched_tool_starts"] == 1
+    acquired = tool("lookup_research", query=receipts[1])
+    assert acquired["hits"][0]["record_id"] == receipts[1] and acquired["hits"][0]["exact_id"]
+    assert tool("lookup_research", query=stop_id)["hits"] == []
     turn = "continue"
     token, _ = prompt(env, work, chat, turn)
     assert "different question" in tool("resume_research", question=qa, plan=mb, error=True)

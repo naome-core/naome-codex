@@ -27,6 +27,8 @@
         empty: 'No research found.',
         failed: 'The research could not be opened.',
         searchLimited: 'More matching research may be available.',
+        receiptMatches: 'Only research saved through Codex was searched.',
+        receiptEmpty: 'No matches in research saved through Codex.',
         questionLimited: 'Some research is unavailable in this overview.',
         claimOpen: 'This claim still needs review.',
         claimRefuted: 'The available measurement contradicts this claim.',
@@ -43,6 +45,8 @@
         empty: 'Keine Forschungsergebnisse gefunden.',
         failed: 'Die Forschung konnte nicht geöffnet werden.',
         searchLimited: 'Es kann weitere passende Forschungsergebnisse geben.',
+        receiptMatches: 'Durchsucht wurde nur Forschung, die über Codex gespeichert wurde.',
+        receiptEmpty: 'Keine Treffer in der über Codex gespeicherten Forschung.',
         questionLimited: 'Ein Teil der Forschung ist in dieser Übersicht nicht verfügbar.',
         claimOpen: 'Diese Aussage muss noch geprüft werden.',
         claimRefuted: 'Der vorliegende Messwert widerspricht dieser Aussage.',
@@ -215,6 +219,8 @@
         if (data?.display_error) message = labels.failed;
       } else if (data?.view === 'question' && data.limited_coverage) {
         message = labels.questionLimited;
+      } else if (Array.isArray(data?.hits) && data.source === 'codex_archive_receipts') {
+        message = cards.length ? labels.receiptMatches : labels.receiptEmpty;
       } else if (Array.isArray(data?.hits) && (['index_incomplete', 'limited'].includes(data.coverage)
           || data.limited_coverage || data.vector_budget_exhausted || data.query_limited)) {
         message = labels.searchLimited;

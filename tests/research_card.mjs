@@ -108,6 +108,14 @@ assert.deepEqual(view.text(), [[['h2', 'Relevant result'], ['p', 'A readable res
 assert.equal(view.notice.textContent, 'Es kann weitere passende Forschungsergebnisse geben.');
 view.receive({structuredContent: {head, coverage: 'complete', hits: []}});
 assert.equal(view.notice.textContent, 'Keine Forschungsergebnisse gefunden.');
+const receiptSearch = {source: 'codex_archive_receipts', coverage: 'limited', limited_coverage: true};
+view.receive({structuredContent: {...receiptSearch, hits: []}});
+assert.equal(view.notice.textContent, 'Keine Treffer in der über Codex gespeicherten Forschung.');
+view.receive({structuredContent: {...receiptSearch, hits: [
+  {record_id: root, subject: 'Bestätigtes Ergebnis', snippet: 'Die Messung wurde wiederholt.'},
+]}});
+assert.deepEqual(view.text(), [[['h2', 'Bestätigtes Ergebnis'], ['p', 'Die Messung wurde wiederholt.']]]);
+assert.equal(view.notice.textContent, 'Durchsucht wurde nur Forschung, die über Codex gespeichert wurde.');
 view.receive({isError: true, structuredContent: {display_error: true}});
 assert.equal(view.notice.textContent, 'Die Forschung konnte nicht geöffnet werden.');
 

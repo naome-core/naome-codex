@@ -54,7 +54,7 @@ Protocol v0.1.11 requires a fresh SQLite archive. Keep the old archive at its or
 
 1. Install the v0.1.11 binary at a separate path. Create a new lab directory and run `/path/to/nao-v0.1.11 --db /path/to/new-lab/archive.sqlite init`.
 2. Keep the workspace, project scope and journal. Enroll the new lab with its own binary as shown below and make it the default for new work. Keep the previous directory enrolled with its matching CLI for historical searches and retries. In chats with a remembered lab, select the new lab before recording and use `remember: true` to keep that selection.
-3. To enable search, create and approve a snapshot of the new archive and configure its `search_head`. Keep any previous head with its original lab. Confirmed Codex receipts remain available through `lookup_research` for an enrolled historical lab. Use its matching CLI to inspect the original evidence.
+3. To search the native archive inventory, create and approve a snapshot of the new archive and configure its `search_head`. Keep any previous head with its original lab. Without a snapshot, `lookup_research` can still search confirmed Codex receipts. Use the matching CLI to inspect the original evidence in a historical archive.
 
 A lab with an `archive` object uses that absolute `nao` path for writes, retries, searches and managed-project checks. A lab with a top-level `directory` uses the global CLI. Install the updated plugin before using pinned archives.
 
@@ -102,7 +102,7 @@ For snapshot search, set `search_head` beside the single `lab` path or on the re
 
 Search defaults to the project's archive scope. If an approved snapshot contains study records filed under a different Protocol scope, set `search_scope` next to that lab's `search_head` to the exact scope to read. This sets the search scope for both exact IDs and text queries. Codex continues to record new evidence under the project's archive scope.
 
-Supply a `query` to `lookup_research` for a background search or to `show_research` to display the matches. Search uses a question, keywords, or a complete Record ID and reports incomplete index coverage even when the current result is empty. Changing the approved snapshot reuses the native worker. Each request carries its own snapshot and scope. The plugin checks the configuration again before returning results.
+Supply a `query` to `lookup_research` for a background search or to `show_research` to display the matches. Search uses a question, keywords, or a complete Record ID and reports incomplete coverage even when the current result is empty. With no approved snapshot configured, the same request searches confirmed Codex receipts in the selected lab and scope by title, summary, or exact Record ID. The response reports limited coverage and lexical mode, including when semantic or hybrid mode was requested. Changing the approved snapshot reuses the native worker. The plugin checks the configuration again before returning results.
 
 Exact IDs and keyword search work without a model. For hybrid or semantic search, configure a local EmbeddingGemma 2 checkpoint and a Python environment with the [Protocol search dependencies](https://github.com/naome-core/naome-protocol/blob/v0.1.11/requirements-search.txt).
 

@@ -1,15 +1,21 @@
-"""Search one approved lab inventory through the native NAOME process."""
+"""Search a scoped native inventory or confirmed Codex research receipts."""
 
 import json
 import os
+import re
 import signal
 import subprocess
 import time
 from concurrent.futures import Future, TimeoutError as ResponseTimeout
-from threading import Thread
+from heapq import nlargest
+from operator import itemgetter
 from pathlib import Path
+from threading import Thread
+from unicodedata import normalize
 
-from bridge import Bridge, DeliveryError, ID, UnsupportedArchiveLayout, archive_command, encode, unsupported_archive, wrong_cli
+from bridge import (Bridge, CONFIRMED_RESEARCH, DeliveryError, ID, UnsupportedArchiveLayout,
+                    archive_command, encode, unsupported_archive, wrong_cli)
+from research_card import summary_preview
 
 MODES = ("auto", "lexical", "semantic", "hybrid")
 QUERY_LIMIT = 1200
@@ -19,6 +25,7 @@ INDEX_BUDGET = 32
 VECTOR_BUDGET = 5000
 RESPONSE_LIMIT = 128 * 1024
 COVERAGE = ("index_complete", "semantic_index_complete", "limited_coverage", "vector_budget_exhausted", "query_limited")
+WORD = re.compile(r"\w+")
 
 
 def missing_search_session(executable, directory):
@@ -155,17 +162,26 @@ class SearchSession:
             raise DeliveryError("The local NAOME search session did not return a valid result.") from error
 
 
-def approved_snapshot(bridge, binding):
+def configured_snapshot(bridge, binding):
     lab = bridge.configured_lab(binding)
-    head = lab["search_head"] if lab else None
-    if not isinstance(head, str) or not ID.fullmatch(head):
-        raise DeliveryError("The selected lab has no approved search snapshot. Configure its search_head.")
+    if lab is None:
+        raise DeliveryError("The selected lab is no longer configured.")
+    head = lab["search_head"]
+    if head is not None and (not isinstance(head, str) or not ID.fullmatch(head)):
+        raise DeliveryError("The selected lab's search_head must be an approved snapshot ID.")
     scope = lab["search_scope"]
     if scope is None:
         scope = binding["project"]
     elif not isinstance(scope, str) or not scope.strip() or "\0" in scope:
         raise ValueError("The selected lab's search_scope must be a nonempty Protocol scope string.")
     return head, scope, lab["nao"] or bridge.nao
+
+
+def approved_snapshot(bridge, binding):
+    snapshot = configured_snapshot(bridge, binding)
+    if snapshot[0] is None:
+        raise DeliveryError("The selected lab has no approved search snapshot. Configure its search_head.")
+    return snapshot
 
 
 def search_runtime(bridge):
@@ -184,17 +200,61 @@ def matches_scope(hit, scope):
             and isinstance(hit.get("id"), str) and ID.fullmatch(hit["id"]))
 
 
+def ranked_receipts(rows, query):
+    def folded(text):
+        return normalize("NFC", text.casefold())
+
+    phrase = folded(query)
+    terms = set(WORD.findall(phrase))
+    for row in rows:
+        title, summary = folded(row["subject"]), folded(row["summary"] or "")
+        title_terms = terms.intersection(WORD.findall(title))
+        summary_terms = terms.intersection(WORD.findall(summary))
+        phrase_match = 2 if phrase in title else int(phrase in summary)
+        matched_terms = len(title_terms | summary_terms)
+        if matched_terms or phrase_match:
+            rank = (matched_terms, phrase_match, len(title_terms), row["captured_at"], row["receipt_order"])
+            yield rank, row
+
+
+def receipt_hits(bridge, binding, query, exact, limit):
+    select = (
+        "SELECT e.record, e.captured_at, json_extract(e.document,'$.kind') AS kind, "
+        "json_extract(e.document,'$.subject') AS subject, json_extract(e.document,'$.fields.summary') AS summary"
+    )
+    params = (binding["project"], binding["lab"])
+    with bridge.open() as db:
+        if exact:
+            matches = db.execute(select + CONFIRMED_RESEARCH + " AND e.record=? LIMIT 1", (*params, query)).fetchall()
+        else:
+            # The maximum rowid supplies the latest receipt when multiple chats acknowledged one ID.
+            rows = db.execute(select + ", MAX(e.rowid) AS receipt_order" + CONFIRMED_RESEARCH +
+                              " GROUP BY e.record", params)
+            matches = [row for _, row in nlargest(limit, ranked_receipts(rows, query), key=itemgetter(0))]
+    return [{"record_id": row["record"], "kind": row["kind"], "subject": row["subject"],
+             "snippet": summary_preview(row["summary"] or ""), "exact_id": exact} for row in matches]
+
+
 def search_research(bridge, binding, arguments, session):
     query, mode, limit = arguments.get("query"), arguments.get("mode", "auto"), arguments.get("limit", 5)
     if not (arguments.keys() <= {"binding_token", "query", "mode", "limit", "project", "lab"}
             and isinstance(query, str) and 0 < len(query.strip()) <= QUERY_LIMIT and "\0" not in query
             and mode in MODES and type(limit) is int and 1 <= limit <= MAX_HITS):
         raise ValueError("Invalid research search arguments.")
-    head, scope, executable = approved_snapshot(bridge, binding)
+    snapshot = configured_snapshot(bridge, binding)
+    head, scope, executable = snapshot
     bridge.require_lab(binding["lab"])
-    model, python = search_runtime(bridge)
     query = query.strip()
     exact = ID.fullmatch(query) is not None
+    if head is None:
+        # Journal receipts belong only to the project scope they were written under.
+        hits = receipt_hits(bridge, binding, query, exact, limit) if scope == binding["project"] else []
+        selected = recheck_read(binding, arguments, session, snapshot)
+        return {"project": selected["project_name"], "lab": selected["lab_name"], "scope": scope,
+                "source": "codex_archive_receipts", "mode": "lexical", "hits": hits,
+                "coverage": "limited", "limited_coverage": True}
+
+    model, python = search_runtime(bridge)
     if exact:
         mode = "lexical"
     elif mode == "auto":
@@ -230,7 +290,7 @@ def search_research(bridge, binding, arguments, session):
                                       "lexical_rank", "semantic_rank", "semantic_similarity") if key in hit
         }})
 
-    selected = recheck_read(binding, arguments, session, (head, scope, executable))
+    selected = recheck_read(binding, arguments, session, snapshot)
     coverage = "complete"
     if not exact and (report["index_complete"] is False
                       or (mode != "lexical" and report["semantic_index_complete"] is False)):
@@ -267,7 +327,7 @@ def recheck_read(binding, arguments, session, snapshot=None):
     if snapshot is None or (snapshot is JOURNAL_ONLY and current.configured_lab(selected)["search_head"] is None):
         return selected
     try:
-        current_snapshot = approved_snapshot(current, selected)
+        current_snapshot = configured_snapshot(current, selected)
     except (DeliveryError, ValueError):
         current_snapshot = None
     if current_snapshot != snapshot:

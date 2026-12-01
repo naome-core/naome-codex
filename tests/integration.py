@@ -185,7 +185,12 @@ def main():
         assert call_tool("show_research", token)["structuredContent"]["records"] == []
         bad_show = call_tool("show_research", token, view="question")
         assert bad_show["isError"] and bad_show["structuredContent"] == {"display_error": True}
-        assert tool("search_research", token, query="calibration")[0]
+        first_lookup = call_tool("lookup_research", token, query="calibration")
+        assert not first_lookup["isError"] and "structuredContent" not in first_lookup
+        fresh = json.loads(first_lookup["content"][0]["text"])
+        assert fresh == {"project": "repo-research", "lab": "default", "scope": "repo-research",
+                         "source": "codex_archive_receipts", "mode": "lexical", "hits": [],
+                         "coverage": "limited", "limited_coverage": True}
         hypothesis = call_tool("record_research", token, category="hypothesis",
                                title="Offline hypothesis", summary="The archive is available locally.", sources=[])
         status = json.loads(hypothesis["content"][0]["text"])
@@ -276,6 +281,30 @@ def main():
         assert (lookup["record_id"], lookup["summary"], lookup["sources"], lookup["linked_records"]) == (
             record, summary.strip(), sources, [origin],
         )
+        # A query works on its first call, even without an executable or a model.
+        keyword = call_tool("lookup_research", reader, query="REFERENCES READBACK", mode="hybrid", limit=1)
+        assert not keyword["isError"] and "structuredContent" not in keyword
+        matches = json.loads(keyword["content"][0]["text"])
+        assert matches["mode"] == "lexical" and matches["source"] == "codex_archive_receipts"
+        assert matches["coverage"] == "limited" and matches["limited_coverage"] and "head" not in matches
+        assert [hit["record_id"] for hit in matches["hits"]] == [record]
+        assert not matches["hits"][0]["exact_id"]
+        shown = call_tool("show_research", reader, query=record)
+        assert not shown["isError"] and shown["structuredContent"]["hits"][0]["exact_id"]
+        assert shown["structuredContent"]["hits"][0]["record_id"] == record
+        pending_search = call_tool("lookup_research", reader, query="Deferred")
+        assert not pending_search["isError"] and json.loads(pending_search["content"][0]["text"])["hits"] == []
+        other_record = other["structuredContent"]["record_id"]
+        foreign = call_tool("lookup_research", reader, query=other_record)
+        assert not foreign["isError"] and json.loads(foreign["content"][0]["text"])["hits"] == []
+        explicit = call_tool("lookup_research", reader, query=other_record, project="desk-research")
+        assert not explicit["isError"] and json.loads(explicit["content"][0]["text"])["hits"][0]["record_id"] == other_record
+        scoped_projects = {**projects, "repo-research": {**projects["repo-research"], "search_scope": "study"}}
+        config.write_text(json.dumps({"nao": str(NAO), "projects": scoped_projects}))
+        scoped = call_tool("lookup_research", reader, query=record)
+        assert not scoped["isError"]
+        report = json.loads(scoped["content"][0]["text"])
+        assert report["scope"] == "study" and report["hits"] == []
         assert json.loads(tool("list_recent_research", reader)[1])["records"] == recent["records"][:1]
         assert tool("list_recent_research", reader, limit=True)[0]
         assert tool("list_recent_research", reader, lab="other")[0]
@@ -294,7 +323,6 @@ def main():
 
         # Rename the enrolled workspace and preserve its journal, then read a second
         # project in the same chat. Both projects use a lab named default.
-        other_record = other["structuredContent"]["record_id"]
         other_head = cli(lab, "snapshot", "Approved project switch fixture", "--root", other_record)
         own_head = cli(lab, "snapshot", "Approved renamed project fixture", "--root", record)
         renamed = {
@@ -337,6 +365,10 @@ def main():
         assert json.loads(tool("research_status", reader)[1])["project"] == "repo"
         search = call_tool("search_research", reader, query=record)["structuredContent"]
         assert search["project"] == "repo" and search["hits"][0]["record_id"] == record
+        excluded = call_tool("lookup_research", reader, query=recovered["local_record"])
+        assert not excluded["isError"]
+        excluded_report = json.loads(excluded["content"][0]["text"])
+        assert excluded_report["head"] == own_head and excluded_report["hits"] == []
         assert archived["scope"] == "repo-research"
 
         invalid = {**renamed, "other-research": {**renamed["other-research"], "default_lab": "absent"}}

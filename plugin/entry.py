@@ -39,7 +39,7 @@ SEARCH_QUERY = {"type": "string", "maxLength": QUERY_LIMIT,
 LOOKUP_FIELDS = {
     **TOKENS, **READ_TARGET, "query": SEARCH_QUERY, "mode": {"type": "string", "enum": list(MODES)},
     "limit": {"type": "integer", "minimum": 1, "maximum": MAX_HITS,
-              "description": "Maximum results. Defaults to one for recent records or five for snapshot search."},
+              "description": "Maximum results. Defaults to one for recent records or five for a query."},
 }
 DETAIL = {"enum": ["compact", "full"], "default": "compact"}
 RECORD_FIELDS = {
@@ -87,7 +87,8 @@ TOOLS = [
     tool("resume_research", "Use a confirmed question and optionally its plan from this chat and lab for this turn.",
          {**TOKENS, "question": {"type": "string"}, "plan": {"type": "string"}},
          ["binding_token", "question"], annotations=RECORD_ANNOTATIONS),
-    tool("lookup_research", "Read recent receipts or search an approved snapshot. Exact IDs need no model.",
+    tool("lookup_research", "Read recent receipts or search an approved snapshot. Without a snapshot, queries use "
+         "keyword or exact ID search across confirmed Codex research in the selected lab and scope.",
          {**LOOKUP_FIELDS, "detail": DETAIL, "display": {"type": "boolean", "default": False}},
          ["binding_token"], annotations=READ_ONLY),
     tool("show_research", "Display an inline research card. Browse recent receipts, search with query, "

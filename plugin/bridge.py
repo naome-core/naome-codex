@@ -19,6 +19,10 @@ from study import check_route, event_context
 from routing import configured_labs, named_lab
 
 PROTOCOL_VERSION = json.loads(Path(__file__).with_name("protocol-release.json").read_text())["protocol_version"]
+CONFIRMED_RESEARCH = (
+    " FROM binding b JOIN entry e USING(session) WHERE b.project=? AND b.lab=? AND e.record IS NOT NULL "
+    "AND (e.event GLOB 'research:*' OR json_extract(e.document,'$.fields.acquisition')='tool_structured_content')"
+)
 
 
 class DeliveryError(Exception):
@@ -137,6 +141,7 @@ class Bridge:
                         session TEXT PRIMARY KEY, project TEXT NOT NULL,
                         lab TEXT NOT NULL, token TEXT NOT NULL UNIQUE
                     );
+                    CREATE INDEX IF NOT EXISTS binding_destination ON binding(project,lab,session);
                     CREATE TABLE IF NOT EXISTS entry (
                         session TEXT NOT NULL, offset INTEGER NOT NULL, event TEXT NOT NULL,
                         document TEXT NOT NULL, record TEXT,
@@ -614,10 +619,8 @@ class Bridge:
         self.require_lab(binding["lab"])
         with self.open() as db:
             rows = db.execute(
-                "SELECT e.record, e.document, e.captured_at FROM binding b JOIN entry e USING(session) "
-                "WHERE b.project=? AND b.lab=? AND e.record IS NOT NULL "
-                "AND (e.event GLOB 'research:*' OR json_extract(e.document,'$.fields.acquisition')='tool_structured_content') "
-                "ORDER BY e.captured_at DESC, e.rowid DESC LIMIT ?",
+                "SELECT e.record, e.document, e.captured_at" + CONFIRMED_RESEARCH +
+                " ORDER BY e.captured_at DESC, e.rowid DESC LIMIT ?",
                 (binding["project"], binding["lab"], limit),
             ).fetchall()
             receipts = []

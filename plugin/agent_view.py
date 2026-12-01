@@ -19,7 +19,7 @@ def recent_view(receipt):
 
 
 def search_view(report):
-    result = select(report, "project", "lab", "head", "scope", "mode", "coverage")
+    result = select(report, "project", "lab", "head", "scope", "source", "mode", "coverage")
     if report["coverage"] != "complete":
         result.update(select(report, "index_complete", "semantic_index_complete", "limited_coverage",
                              "vector_budget_exhausted", "query_limited"))

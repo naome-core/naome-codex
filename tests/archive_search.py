@@ -99,7 +99,7 @@ def main():
                 reply = call(token, query, **extra)
                 assert not reply["isError"], reply
                 report = json.loads(reply["content"][0]["text"])
-                if report["hits"] or report.get("coverage") in {"index_incomplete", "limited"}:
+                if report["hits"] or report["coverage"] != "complete":
                     assert reply["structuredContent"] == report and "_meta" not in reply
                 else:
                     assert "structuredContent" not in reply
@@ -118,6 +118,8 @@ def main():
                 configure()
                 assert call(token, "detector", head=newer_head)["isError"]
                 assert call(token, "detector", mode="semantic")["isError"]
+                no_pin = result(token, only_b, lab="B", mode="semantic")
+                assert no_pin["mode"] == "lexical" and no_pin["hits"] == []
                 assert not launches.exists()
                 exact = result(token, approved, mode="semantic")
                 assert exact["head"] == head_a and exact["mode"] == "lexical" and exact["scope"] == "calibration"
@@ -176,8 +178,11 @@ def main():
                     assert launches.read_text() == native_worker
                     print("PASS: an offline German paraphrase and hybrid query found the approved result.")
 
-                assert call(token, only_b, lab="B")["isError"]
                 lab_settings = settings["projects"]["calibration"]["labs"]["B"]
+                lab_settings["search_head"] = ""
+                configure()
+                assert "search_head" in call(token, only_b, lab="B")["content"][0]["text"]
+                assert call(token, only_b, lab="B")["isError"]
                 lab_settings.update(search_head=head_b, search_scope=study_scope)
                 for setting in ("search_head", "search_scope"):
                     configure()
