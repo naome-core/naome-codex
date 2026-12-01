@@ -44,7 +44,7 @@ LOOKUP_FIELDS = {
 DETAIL = {"enum": ["compact", "full"], "default": "compact"}
 RECORD_FIELDS = {
     "detail": DETAIL,
-    "measurement_file": {"type": "string", "description": "Read a measurement JSON file relative to this turn's working directory."},
+    "measurement_file": {"type": "string", "description": "Workspace-relative JSON file with one scalar measurement or one paired instrument reading."},
     **TOKENS, **RESEARCH_FIELDS, "display": {"type": "boolean", "default": False},
     "category": {"type": "string", "enum": list(KINDS)},
     "title": {"type": "string", "maxLength": 180},
