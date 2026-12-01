@@ -10,6 +10,7 @@ import subprocess
 import time
 import tempfile
 from contextlib import ExitStack
+from functools import cache
 from pathlib import Path
 
 from claim_review import assess, initial_readings, review, review_correction
@@ -20,6 +21,9 @@ from pinned_evidence import PinnedEvidence
 from protocol_cli import DeliveryError, UnsupportedArchiveLayout, archive_command, archive_file, unsupported_archive, wrong_cli
 from routing import configured_labs, named_lab
 from study import check_route, event_context, parent_reference
+
+BRIDGE_ERRORS = (DeliveryError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.TimeoutExpired)
+
 
 def encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -80,21 +84,19 @@ class Bridge:
         if not isinstance(cwd, str) or not Path(cwd).is_absolute() or not self.projects:
             return None
         location = Path(cwd).resolve()
-        candidate = git_common_dir(location)
-        matched = [name for name, project in self.projects.items() if self.owns_workspace(project, location, candidate)]
+        repository_at = cache(git_common_dir)
+        matched = [name for name, project in self.projects.items()
+                   if self.owns_workspace(project, location, repository_at)]
         return matched[0] if len(matched) == 1 else None
 
     @staticmethod
-    def owns_workspace(project, location, candidate):
-        root = Path(project["workspace"])
-        if not root.is_absolute():
-            raise ValueError("Workspace paths must be absolute.")
-        root = root.resolve()
+    def owns_workspace(project, location, repository_at):
+        root = Path(project["workspace"]).resolve()
         if root == location:
             return True
-        owner = git_common_dir(root)
+        owner = repository_at(root)
         # A nested Git repository is a different workspace.
-        return owner == candidate if owner is not None else root in location.parents
+        return owner == repository_at(location) if owner is not None else root in location.parents
 
     def open(self):
         return open_journal(self.state)
@@ -190,7 +192,7 @@ class Bridge:
             row = self.route(db, "t.session=? AND t.turn=?", (session, turn))
         if row and row["lab"] and row["workspace_project"] in self.projects:
             location = Path(cwd).resolve()
-            if self.owns_workspace(self.projects[row["workspace_project"]], location, git_common_dir(location)):
+            if self.owns_workspace(self.projects[row["workspace_project"]], location, git_common_dir):
                 return self.resolve_binding(row)
 
     def authorized(self, token):

@@ -25,7 +25,7 @@ import sys
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 from archive_search import SearchSession
-from entry import dispatch
+from mcp_server import dispatch
 
 token, approved = sys.argv[2:]
 with SearchSession() as session, patch.object(session, 'find', wraps=session.find) as calls:

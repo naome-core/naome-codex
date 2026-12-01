@@ -418,9 +418,17 @@ def main():
         linked, nested = temp / "linked-worktree", work / "nested-repo"
         git("worktree", "add", "--detach", str(linked))
         git("init", "-q", str(nested))
+        ambiguous = {**projects, "linked-research": {"workspace": str(linked), "lab": str(lab)}}
+        config.write_text(json.dumps({"nao": str(NAO), "projects": ambiguous}))
+        assert hook("UserPromptSubmit", work, "ambiguous-workspace") == {}
+        assert hook("UserPromptSubmit", linked, "ambiguous-workspace") == {}
+        config.write_text(json.dumps({"nao": str(NAO), "projects": projects}))
+
         hook_token = token_for(work, "reader-session", "worktree-hook")
         event = {"turn_id": "worktree-hook", "tool_name": "Bash", "tool_use_id": "linked",
                  "tool_input": {}, "tool_response": {"exit_code": 0}}
+        assert hook("PostToolUse", work, "reader-session", **{**event, "tool_use_id": "root"}) == {}
+        assert not call_tool("inspect_research", hook_token, tool_call_id="root")["isError"]
         assert hook("PostToolUse", linked, "reader-session", **event) == {}
         quiet = call_tool("inspect_research", hook_token, tool_call_id="linked")
         quiet_record = json.loads(quiet["content"][0]["text"])
@@ -436,6 +444,8 @@ def main():
         assert not status["isError"] and json.loads(status["content"][0]["text"])["execution_status"] == "unknown"
         assert hook("PostToolUse", nested, "reader-session", **{**event, "tool_use_id": "nested"}) == {}
         assert hook("PostToolUse", desk, "reader-session", **{**event, "tool_use_id": "other"}) == {}
+        for rejected in ("nested", "other"):
+            assert call_tool("inspect_research", hook_token, tool_call_id=rejected)["isError"]
 
         print("PASS: local archives, journal recovery, scoped reads, worktree routing and MCP cards.")
 

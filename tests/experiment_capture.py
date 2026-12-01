@@ -195,7 +195,7 @@ def interleaved_delivery(root):
     with patch.object(sys, "path", [str(ENTRY.parent), *sys.path]):
         from archive_search import SearchSession
         from bridge import Bridge
-        from entry import dispatch
+        from mcp_server import dispatch
 
     lab, work, cfg = (root / name for name in ("lab", "work", "config.json"))
     initialize(lab)
