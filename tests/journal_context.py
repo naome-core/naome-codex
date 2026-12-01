@@ -2,10 +2,12 @@
 
 import json
 import os
+import sqlite3
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
-from integration import NAO, cli, initialize, invoke, prompt, value
+from integration import NAO, call, cli, initialize, invoke, prompt, value
 
 
 def run(root, disconnected):
@@ -58,8 +60,57 @@ def run(root, disconnected):
     assert {row["record_id"] for row in dependents} == {callback_id, o_a}
 
 
+def dependent_coverage(root):
+    work, foreign_work, lab, config, journal = (root / name for name in
+                                               ("work", "foreign", "lab", "config.json", "journal.sqlite"))
+    work.mkdir()
+    foreign_work.mkdir()
+    initialize(lab)
+    config.write_text(json.dumps({"nao": str(NAO), "projects": {
+        "study": {"workspace": str(work), "lab": str(lab)},
+        "foreign": {"workspace": str(foreign_work), "lab": str(lab)},
+    }}))
+    env = dict(os.environ, NAOME_CODEX_CONFIG=str(config), NAOME_CODEX_STATE=str(journal))
+    token, _ = prompt(env, work, "coverage", "write")
+    prompt(env, foreign_work, "hidden", "write")
+    target = value(env, "capture_research", binding_token=token, category="question",
+                   title="Check dependency coverage", summary="Compare the bounded view.", sources=[])["local_record"]
+    inputs = [{"role": role, "target": target} for role in ("question", "references")]
+
+    def add(project, start, stop):
+        body = json.dumps({"kind": "plan", "scope": project, "subject": "Dependent method", "fields": {}, "inputs": inputs})
+        with closing(sqlite3.connect(journal)) as db, db:
+            session = db.execute("SELECT session FROM binding WHERE project=?", (project,)).fetchone()[0]
+            for offset in range(start, stop):
+                identifier = f"1:0:{offset:064x}"
+                db.execute("INSERT INTO entry(session,offset,event,document,record) VALUES(?,?,?,?,?)",
+                           (session, offset, f"research:fixture-{offset}", body, identifier))
+                db.executemany("INSERT INTO journal_link VALUES(?,?,?,'')",
+                               ((identifier, edge["role"], target) for edge in inputs))
+
+    def inspect(view):
+        return value(env, "inspect_research", binding_token=token, record_id=target, view=view)
+
+    add("foreign", 100, 103)
+    add("study", 1, 65)
+    summary, full = inspect("summary"), inspect("record")
+    assert not summary["limited_coverage"] and not full["limited_coverage"]
+    assert "dependents" not in summary and len(full["dependents"]) == 64
+    assert full["dependents"][0]["roles"] == ["question", "references"]
+    add("study", 65, 66)
+    summary, full = inspect("summary"), inspect("record")
+    assert summary["limited_coverage"] and full["limited_coverage"]
+    assert [row["record_id"] for row in full["dependents"]] == [
+        f"1:0:{offset:064x}" for offset in range(65, 1, -1)
+    ]
+    card = call(env, "show_research", binding_token=token, record_id=target)
+    assert not card["isError"] and json.loads(card["content"][0]["text"]) == summary
+
+
 if __name__ == "__main__":
     for disconnected in (False, True):
         with tempfile.TemporaryDirectory() as directory:
             run(Path(directory).resolve(), disconnected)
-    print("PASS: two independent questions, durable offline links, retries and late hook replay.")
+    with tempfile.TemporaryDirectory() as directory:
+        dependent_coverage(Path(directory).resolve())
+    print("PASS: durable offline links, late hook replay and scoped dependent coverage.")

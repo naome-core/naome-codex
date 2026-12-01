@@ -13,6 +13,41 @@ from pathlib import Path
 from integration import ENTRY, NAO, RELEASE, cli, initialize, instrument_cli, prompt, value
 
 
+def compact_query_avoids_link_reads(env, token, approved, control):
+    source = Path(env["NAOME_CODEX_CONFIG"])
+    config = source.with_name("counted-search.json")
+    settings = json.loads(source.read_text())
+    settings["nao"] = str(NAO)
+    config.write_text(json.dumps(settings))
+    script = """
+import json
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from archive_search import SearchSession
+from entry import dispatch
+
+token, approved = sys.argv[2:]
+with SearchSession() as session, patch.object(session, 'find', wraps=session.find) as calls:
+    def lookup(**options):
+        reply = dispatch({'method': 'tools/call', 'params': {'name': 'lookup_research',
+                          'arguments': {'binding_token': token, 'query': approved, **options}}}, session)
+        assert not reply['isError'], reply
+        return json.loads(reply['content'][0]['text'])['hits'][0]
+    compact = lookup()
+    short_count = calls.call_count
+    calls.reset_mock()
+    full = lookup(detail='full')
+    print(json.dumps([short_count, calls.call_count, compact, full]))
+"""
+    raw = subprocess.check_output([sys.executable, "-c", script, str(ENTRY.parent), token, approved],
+                                  env={**env, "NAOME_CODEX_CONFIG": str(config)}, encoding="utf-8", timeout=30)
+    short_count, full_count, compact, full = json.loads(raw)
+    assert short_count == 1 and full_count > short_count
+    assert all(full[key] == value for key, value in compact.items()) and "links" not in compact
+    assert full["links"] == [{"role": "references", "target": control}]
+
+
 def journal_keywords():
     with tempfile.TemporaryDirectory(prefix="naome-codex-journal-search-") as directory:
         root = Path(directory).resolve()
@@ -178,6 +213,7 @@ def main():
                 assert exact["hits"][0]["record_id"] == approved and exact["hits"][0]["exact_id"]
                 assert exact["hits"][0]["links"] == [{"role": "references", "target": control}]
                 assert foreign not in json.dumps(exact)
+                compact_query_avoids_link_reads(env, token, approved, control)
                 assert result(token, foreign)["hits"] == []
                 assert result(token, newer)["hits"] == []
                 assert call(token, foreign, scope="another-project")["isError"]

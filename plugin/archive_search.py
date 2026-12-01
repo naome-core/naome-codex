@@ -259,7 +259,7 @@ def receipt_hits(bridge, binding, query, exact, limit):
              "snippet": summary_preview(row["summary"] or ""), "exact_id": exact} for row in matches]
 
 
-def search_research(bridge, binding, arguments, session, *, for_card=False):
+def search_research(bridge, binding, arguments, session, *, for_card=False, include_links=True):
     query, mode, limit = arguments.get("query"), arguments.get("mode", "auto"), arguments.get("limit", 5)
     source = arguments.get("source")
     if not (arguments.keys() <= {"binding_token", "query", "mode", "limit", "project", "lab", "source"}
@@ -314,7 +314,7 @@ def search_research(bridge, binding, arguments, session, *, for_card=False):
     for hit in candidates:
         links = []
         # An exact card reads the full record and verifies its links through the same snapshot.
-        candidate_links = None if card_record else hit.get("links")
+        candidate_links = hit.get("links") if include_links and not card_record else None
         for link in candidate_links[:8] if isinstance(candidate_links, list) else ():
             if not isinstance(link, dict) or not isinstance(link.get("role"), str):
                 continue

@@ -124,7 +124,7 @@ def show_record(bridge, binding, arguments, search):
     if view not in ("record", "question") or "record_id" not in arguments:
         raise ValueError("Provide a record ID and use view=record or view=question.")
     record = inspect_research(bridge, binding, {**arguments, "view": view}, search,
-                              include_question_content=view == "question")
+                              include_question_content=view == "question", include_dependents=False)
     if view == "question":
         content = record.pop("card_content")
         return {**tool_result(question_card_view(record)), "structuredContent": record,
@@ -227,7 +227,7 @@ def do_tool(name, arguments, search):
         return reply
     if name == "search_research":
         target = bridge.read_destination(binding, arguments)
-        result = search_research(bridge, target, arguments, search, for_card=show)
+        result = search_research(bridge, target, arguments, search, for_card=show, include_links=not compact or display)
         hits = result["hits"]
         if (show and len(hits) == 1 and hits[0].get("exact_id") is True
                 and hits[0]["record_id"] == arguments["query"].strip()):
@@ -238,7 +238,7 @@ def do_tool(name, arguments, search):
         return reply
     if name == "inspect_research":
         if arguments.get("view", "summary") == "summary":
-            record = inspect_research(bridge, binding, {**arguments, "view": "record"}, search)
+            record = inspect_research(bridge, binding, {**arguments, "view": "record"}, search, include_dependents=False)
             return tool_result(record_view(record))
         return tool_result(inspect_research(bridge, binding, arguments, search))
     if name == "retry_research_delivery":

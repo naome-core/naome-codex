@@ -19,37 +19,45 @@ RECORD_REFERENCE = re.compile(r"1:[012]:[0-9a-f]{64}")
 NATIVE_COVERAGE_REASONS = {
     "candidate_budget", "record_budget", "dependency_budget", "byte_budget", "unavailable_record", "unavailable_input",
 }
+RECEIPT_DESTINATION = (" CROSS JOIN binding b ON b.session=e.session "
+                       "WHERE b.project=? AND b.lab=? AND e.record IS NOT NULL")
 
 
-def receipt_view(bridge, target, identifier, *, journal_only=False):
+def receipt_dependents(db, target, identifier, *, include_details):
+    source = (" FROM (SELECT DISTINCT owner FROM journal_link WHERE target=?) links "
+              "CROSS JOIN entry e ON e.record=links.owner" + RECEIPT_DESTINATION)
+    args = (identifier, target["project"], target["lab"])
+    if not include_details:
+        # A summary needs only the truncation signal, so earlier records need no ordering or decoding.
+        overflow = db.execute("SELECT 1" + source + " LIMIT 1 OFFSET ?", (*args, LIMIT)).fetchone()
+        return {"limited_coverage": overflow is not None}
+    incoming = db.execute("SELECT e.record,e.document" + source + " ORDER BY e.rowid DESC LIMIT ?",
+                          (*args, LIMIT + 1)).fetchall()
+    dependents = []
+    for row in incoming[:LIMIT]:
+        citing = json.loads(row["document"])
+        dependents.append({"record_id": row["record"], "kind": citing["kind"], "title": citing["subject"],
+                           "roles": sorted({edge["role"] for edge in citing["inputs"] if edge["target"] == identifier})})
+    return {"dependents": dependents, "limited_coverage": len(incoming) > LIMIT}
+
+
+def receipt_view(bridge, target, identifier, *, journal_only=False, include_dependents=True):
     args = (target["project"], target["lab"])
     with bridge.open() as db:
         db.execute("BEGIN")
-        base = (" FROM entry e JOIN binding b USING(session) WHERE b.project=? AND b.lab=? "
-                "AND e.record IS NOT NULL ")
-        row = db.execute("SELECT e.document,e.captured_at" + base + "AND e.record=? LIMIT 1",
+        row = db.execute("SELECT e.document,e.captured_at FROM entry e" + RECEIPT_DESTINATION + " AND e.record=? LIMIT 1",
                          (*args, identifier)).fetchone()
         if row is None:
             return None
-        incoming = db.execute(
-            "SELECT e.record,e.document" + base +
-            "AND e.record IN (SELECT owner FROM journal_link WHERE target=?) "
-            "ORDER BY e.rowid DESC LIMIT ?", (*args, identifier, LIMIT + 1),
-        ).fetchall()
+        related = receipt_dependents(db, target, identifier, include_details=include_dependents)
         document = json.loads(row["document"])
         status = {}
         if document["kind"] == "claim":
             snapshot = None if journal_only else bridge.review_snapshot(target)
             status["review"] = review(db, target, identifier, document, snapshot)
-    fields = document["fields"]
-    dependents = []
-    for item in incoming[:LIMIT]:
-        citing = json.loads(item["document"])
-        dependents.append({"record_id": item["record"], "kind": citing["kind"], "title": citing["subject"],
-                           "roles": sorted({edge["role"] for edge in citing["inputs"] if edge["target"] == identifier})})
     return {"source": RECEIPT_SOURCE, "kind": document["kind"], "title": document["subject"],
-            "fields": fields, **status, **record_details(document), "dependents": dependents,
-            "limited_coverage": len(incoming) > LIMIT, "captured_at": row["captured_at"].replace(" ", "T") + "Z"}
+            "fields": document["fields"], **status, **record_details(document), **related,
+            "captured_at": row["captured_at"].replace(" ", "T") + "Z"}
 
 
 def snapshot_record(pinned, identifier):
@@ -68,7 +76,7 @@ def exact_search_record(bridge, target, arguments, session, report):
     identifier = report["hits"][0]["record_id"]
     snapshot = configured_snapshot(bridge, target)
     if report.get("source") == RECEIPT_SOURCE:
-        data = receipt_view(bridge, target, identifier, journal_only=True)
+        data = receipt_view(bridge, target, identifier, journal_only=True, include_dependents=False)
     else:
         data = snapshot_record(bridge.review_snapshot(target), identifier)
     if data is None:
@@ -197,7 +205,7 @@ def journal_question(bridge, target, root, scope, include_question_content):
     return report
 
 
-def inspect_research(bridge, binding, arguments, session, *, include_question_content=False):
+def inspect_research(bridge, binding, arguments, session, *, include_question_content=False, include_dependents=True):
     view = arguments.get("view", "record")
     if "tool_call_id" in arguments:
         call_id = arguments["tool_call_id"]
@@ -219,7 +227,7 @@ def inspect_research(bridge, binding, arguments, session, *, include_question_co
     result = {"project": target["project_name"], "lab": target["lab_name"], "record_id": root, "view": view}
     bridge.require_lab(target["lab"])
     if view in ("record", "live_impact"):
-        receipt = (receipt_view(bridge, target, root) if view == "record" else
+        receipt = (receipt_view(bridge, target, root, include_dependents=include_dependents) if view == "record" else
                    {"source": RECEIPT_SOURCE, **live_impact(bridge, target, root)})
         if receipt is None:
             receipt = snapshot_record(bridge.review_snapshot(target), root)
