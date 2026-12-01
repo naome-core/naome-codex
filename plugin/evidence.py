@@ -15,6 +15,7 @@ ROLES = ("question", "plan", "claim", "occurrence", "reading", "evidence", "sour
 TARGET_KINDS = {"question": {"question"}, "plan": {"plan"}, "claim": {"claim"},
                 "reading": {"occurrence"}, "occurrence": {"occurrence"}}
 SUPPORT_ROLES = {"reading", "occurrence", "evidence", "source-input"}
+CONTEXT_KINDS = {"question", "plan", "claim", "notice"}
 TEXT = {"type": "string", "minLength": 1, "maxLength": 500}
 INTEGER = {"type": "integer", "minimum": -(2**63), "maximum": 2**63 - 1}
 
@@ -41,6 +42,21 @@ MEASUREMENTS = [
     {"quantity": TEXT, "value": {"type": "number"}, "unit": TEXT},
     {"gauge": TEXT, "positions": pair(INTEGER), "mode": TEXT, "event": INTEGER, "unit": TEXT, "source": TEXT},
 ]
+DESIGN = object_schema({
+    "approach": {**TEXT, "description": "Chosen method and why it fits the question."},
+    "scope": {**TEXT, "description": "Population, corpus, formal domain, or conditions covered."},
+    "criterion": {**TEXT, "description": "What evidence would answer the question or change the conclusion."},
+    "outcome_access": {"enum": ["unseen", "seen", "unknown", "not_applicable"],
+                       "description": "Author's declaration of outcome access when writing the plan."},
+    "stopping_rule": {**TEXT, "description": "End condition or resource bound when it affects the inference."},
+    "method_reference": {**TEXT, "description": "Applicable primary method or standard, including edition when material."},
+}, ["approach", "scope", "criterion", "outcome_access"])
+EVALUATION = object_schema({
+    "outcome": {"enum": ["supported", "refuted", "inconclusive", "descriptive"]},
+    "basis": {**TEXT, "description": "How the evidence bears on the plan's criterion."},
+    "limits": {**TEXT, "description": "Material uncertainty, assumptions, or competing explanations."},
+    "next_check": {**TEXT, "description": "The smallest useful check still open, when there is one."},
+}, ["outcome", "basis", "limits"])
 RESEARCH_FIELDS = {
     "assertion": {"oneOf": [object_schema(MEASUREMENTS[0], list(MEASUREMENTS[0])),
                             object_schema({"difference_above": INTEGER, "unit": TEXT}, ["difference_above", "unit"])],
@@ -52,11 +68,46 @@ RESEARCH_FIELDS = {
     "coverage": {"$ref": "#/$defs/coverage", "description": "Affected extent of a correct-input notice."},
     "measurement": {"oneOf": [object_schema(fields, list(fields)) for fields in MEASUREMENTS],
                     "description": "Observed numeric quantity and unit, or two signed integer instrument positions."},
+    "design": {**DESIGN, "description": "Structured method record with one explicit question input."},
+    "evaluation": {**EVALUATION, "description": "Authored judgement on a result, with question, plan and evidence inputs."},
 }
 
 
 def text_field(value):
     return isinstance(value, str) and 0 < len(value.strip()) <= 500
+
+
+def has_support(inputs, documents):
+    return any(edge["role"] in SUPPORT_ROLES and documents[edge["target"]]["kind"] not in CONTEXT_KINDS
+               for edge in inputs)
+
+
+def workflow_fields(category, arguments, inputs, documents):
+    fields = {}
+    for name, kind, schema in (("design", "method", DESIGN), ("evaluation", "result", EVALUATION)):
+        if name not in arguments:
+            continue
+        if category != kind:
+            raise ValueError(f"Only a {kind} accepts {name}.")
+        value = arguments[name]
+        properties = schema["properties"]
+        if (not isinstance(value, dict) or not set(schema["required"]) <= value.keys() <= properties.keys()
+                or not all(item in properties[key]["enum"] if "enum" in properties[key] else text_field(item)
+                           for key, item in value.items())):
+            raise ValueError(f"Provide a valid {name} with all required fields.")
+        fields[name] = {key: item.strip() for key, item in value.items()}
+    if fields:
+        questions = {edge["target"] for edge in inputs if edge["role"] == "question"}
+        if len(questions) != 1:
+            raise ValueError("A design or evaluation needs exactly one explicit question input.")
+    if "evaluation" in fields:
+        plans = {edge["target"] for edge in inputs if edge["role"] == "plan"}
+        if len(plans) != 1 or not has_support(inputs, documents):
+            raise ValueError("An evaluation needs exactly one explicit plan and a typed evidence input.")
+        plan = documents[next(iter(plans))]
+        if {edge["target"] for edge in plan["inputs"] if edge["role"] == "question"} != questions:
+            raise ValueError("The evaluation plan must belong to its question.")
+    return fields
 
 
 def signed(value):

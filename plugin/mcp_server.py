@@ -10,7 +10,10 @@ from agent_view import question_card_view, recent_view, record_view, search_view
 from archive_search import MAX_HITS, MODES, QUERY_LIMIT, RECEIPT_SOURCE, SearchSession, recheck_evidence, search_research
 from bridge import BRIDGE_ERRORS, Bridge, digest, encode
 from claim_review import assess, validate_replacement
-from evidence import checked_statement, measurement, reading_value, COVERAGE_SCHEMA, ID, KINDS, RESEARCH_FIELDS, record_details, research_fields, research_inputs
+from evidence import (
+    COVERAGE_SCHEMA, ID, KINDS, RESEARCH_FIELDS, checked_statement, measurement, reading_value, record_details,
+    research_fields, research_inputs, workflow_fields,
+)
 from project import PROJECT, create_project
 from protocol_cli import DeliveryError
 from research_card import (
@@ -98,7 +101,7 @@ TOOLS = [
           "tool_call_id": {"type": "string", "description": "Tool event in this chat and lab."},
           "view": {"enum": ["summary", "record", "question", "impact", "live_impact"], "default": "summary"}},
          ["binding_token"], annotations=READ_ONLY),
-    tool("capture_research", "Record research quietly. File measurements and checked claims generate their own text.",
+    tool("capture_research", "Record research quietly. Link structured method designs and result evaluations to their evidence.",
          RECORD_FIELDS, RECORD_REQUIRED, annotations=RECORD_ANNOTATIONS),
     tool("assess_research", "Recheck a confirmed claim and replay a native receipt for supported measurement profiles.",
          {**TOKENS, "record_id": {"type": "string"}}, ["binding_token", "record_id"], annotations=RECORD_ANNOTATIONS),
@@ -263,6 +266,7 @@ def do_tool(name, arguments, search):
     references = sorted(set(supplied))
     inputs = research_inputs(arguments, category, references)
     documents = bridge.validate_inputs(binding, category, inputs)
+    workflow = workflow_fields(category, arguments, inputs, documents)
     readings = [e["target"] for e in inputs if e["role"] == "reading"]
     assertion = arguments.get("assertion")
     if "assertion" in arguments:
@@ -291,6 +295,7 @@ def do_tool(name, arguments, search):
     fields = {"summary": summary.strip(), "sources": sources, "recorded_by": "Codex MCP",
               "codex_turn": binding["turn"]}
     scientific = research_fields(category, arguments, inputs, fields["summary"])
+    scientific.update(workflow)
     if artifact:
         scientific.update(acquisition="workspace_json", artifact=artifact)
     if category == "measurement":

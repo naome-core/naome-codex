@@ -123,6 +123,12 @@ Exact IDs and keyword search work without a model. For hybrid or semantic search
 - Use `capture_research` for quiet writes. To display a confirmed write, pass its receipt ID as `record_id` to `show_research`. The server advertises one write schema. Existing clients can still call the older `record_research` alias. Use `research_status` to see outstanding work and `retry_research_delivery` to retry it locally.
 - The repository contains synthetic integration fixtures. User archives, configuration, and the journal remain on the local machine.
 
+### Plan and evaluate an investigation
+
+The [research skill](plugin/skills/naome-lab-research/SKILL.md) chooses a method for each material conclusion and provides references for studies that need more guidance. An optional `design` on a `method` records the approach, scope, decision criterion, and the author's declared access to the outcome. Link it to one confirmed question. A recorded declaration describes the author's account of timing.
+
+An optional `evaluation` on a `result` records the outcome, evidence basis, material limits, and an open check when useful. Link one question, a plan for that question, and typed evidence such as an observation, reading, or premise used. The result remains a Protocol Derivation. A native assessment is available through the supported verifier. Use `inspect_research` to read the structured design and evaluation.
+
 ### Acquire a measurement
 
 During an active study, the completion hook recognizes a supported measurement in an MCP result's `structuredContent`, either directly or under `measurement`. A scalar carries `quantity`, `value` and `unit`. A paired reading carries `gauge`, `mode`, `event`, `positions`, `unit` and `source`. The hook archives the validated reading, the call ID and the response digest. Failed results and unrecognized shapes produce metadata-only observations. Cite the returned measurement ID as a `reading`. Two independent calls have separate receipts even when their values agree.

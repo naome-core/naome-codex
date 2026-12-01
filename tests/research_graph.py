@@ -13,6 +13,66 @@ def link(role, target, **kwargs):
     return {"role": role, "target": target, **kwargs}
 
 
+def workflow_records():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        lab, work, config = (root / name for name in ("lab", "work", "config.json"))
+        work.mkdir()
+        initialize(lab)
+        config.write_text(json.dumps({"nao": str(NAO), "projects": {"study": {"workspace": str(work), "lab": str(lab)}}}))
+        env = dict(os.environ, NAOME_CODEX_CONFIG=str(config), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
+        token, _ = prompt(env, work, "interdisciplinary", "first")
+
+        def capture(category, title, *, error=False, sources=(), **arguments):
+            return value(env, "capture_research", error=error, binding_token=token, category=category, title=title,
+                         summary=title, sources=list(sources), **arguments)
+
+        def inspect(identifier, **arguments):
+            return value(env, "inspect_research", binding_token=token, record_id=identifier, **arguments)
+
+        first = capture("question", "When did the archive open?")["local_record"]
+        second = capture("question", "Who could attend?")["local_record"]
+        ask_first = link("question", first)
+        design = {"approach": "Compare the dated register and announcement", "scope": "Two primary sources",
+                  "criterion": "An entry reporting a completed opening gives evidence of the date",
+                  "outcome_access": "seen", "stopping_rule": "Compare the two named sources"}
+        assert "explicit question" in capture("method", "Compare sources", design=design, error=True)
+        assert "valid design" in capture("method", "Compare sources", inputs=[ask_first],
+                                         design={**design, "outcome_access": "verified_unseen"}, error=True)
+        method = capture("method", "Compare sources", inputs=[ask_first], design=design)["local_record"]
+        assert inspect(method)["design"] == design
+        evidence = capture("observation", "One source is a proposed date", sources=["Announcement, line 7"],
+                           inputs=[ask_first, link("plan", method)])["local_record"]
+        evaluation = {"outcome": "inconclusive", "basis": "The announcement names a planned date only.",
+                      "limits": "The dated register has no entry confirming execution.",
+                      "next_check": "Find a contemporary visitor log."}
+        assert "typed evidence" in capture("result", "Date remains open", inputs=[ask_first, link("plan", method)],
+                                           sources=["Announcement, line 7"], evaluation=evaluation, error=True)
+        assert "typed evidence" in capture("result", "Date remains open",
+                                           inputs=[ask_first, link("plan", method), link("source-input", second)],
+                                           evaluation=evaluation, error=True)
+        support = [link("plan", method), link("evidence", evidence)]
+        assert "belong to its question" in capture("result", "Date remains open", inputs=[link("question", second), *support],
+                                                  evaluation=evaluation, error=True)
+        assert "Only a result" in capture("claim", "Date remains open", inputs=[ask_first, *support],
+                                          evaluation=evaluation, error=True)
+        result = capture("result", "Date remains open", inputs=[ask_first, *support], evaluation=evaluation)["local_record"]
+        assert capture("result", "Date remains open", inputs=[ask_first, *support], evaluation=evaluation)["local_record"] == result
+        summary = inspect(result)
+        assert summary["evaluation"] == evaluation and "review" not in summary
+        graph = inspect(first, view="question")
+        assert result in {row["record_id"] for row in graph["records"]}
+        snapshot = cli(lab, "snapshot", "Read the scientific workflow in Protocol")
+        plan = cli(lab, "show", snapshot, method)
+        derivation = cli(lab, "show", snapshot, result)
+        assert plan["kind"] == "plan" and plan["fields"]["design"] == design
+        assert derivation["kind"] == "derivation" and derivation["fields"]["evaluation"] == evaluation
+        assert {edge["role"]: edge["target"] for edge in derivation["inputs"]} == {
+            "question": first, "plan": method, "evidence": evidence,
+        }
+    print("PASS: structured workflow records and cross-question rejection through MCP and Protocol.")
+
+
 def pinned_input_scope():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -334,3 +394,4 @@ if __name__ == "__main__":
     main()
     predecessor_tasks()
     pinned_input_scope()
+    workflow_records()

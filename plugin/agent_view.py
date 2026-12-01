@@ -40,6 +40,7 @@ def record_view(record):
                     "limited_coverage", "measurement", "coverage", "review")
     result.update(select(fields, "category", "statement", "execution_status", "exit_code", "isError",
                          "hook_event", "unmatched_tool_starts", "tool_name", "tool_call_id", "context_basis", "acquisition", "artifact", "sources"))
+    result.update(select(fields, "design", "evaluation"))
     if "statement" not in result and fields.get("summary"):
         result["summary"] = summary_preview(fields["summary"])
     if record.get("inputs"):

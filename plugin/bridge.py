@@ -14,7 +14,7 @@ from functools import cache
 from pathlib import Path
 
 from claim_review import assess, initial_readings, review, review_correction
-from evidence import ID, KINDS, SUPPORT_ROLES, TARGET_KINDS, reading_value, record_details
+from evidence import CONTEXT_KINDS, ID, KINDS, TARGET_KINDS, has_support, reading_value, record_details
 from journal import latest_confirmed_receipts, open_journal
 from local_paths import CONFIG_DIR, STATE_DIR
 from pinned_evidence import PinnedEvidence
@@ -356,7 +356,6 @@ class Bridge:
                 if document is None:
                     raise ValueError("A typed input needs a confirmed lab receipt or a readable record in its approved scope.")
                 documents[target] = document
-        contextual_kinds = {"question", "plan", "claim", "notice"}
         for edge in typed:
             kind = documents[edge["target"]]["kind"]
             if edge["role"] in {"reading", "replacement-reading"}:
@@ -364,12 +363,9 @@ class Bridge:
             allowed = TARGET_KINDS.get(edge["role"])
             if allowed and kind not in allowed:
                 raise ValueError(f"The {edge['role']} link cannot point to a {kind} record.")
-            if edge["role"] == "evidence" and kind in contextual_kinds:
+            if edge["role"] == "evidence" and kind in CONTEXT_KINDS:
                 raise ValueError("Cite the evidence behind the assertion as evidence.")
-        if category == "claim" and not any(
-            edge["role"] in SUPPORT_ROLES and documents[edge["target"]]["kind"] not in contextual_kinds
-            for edge in typed
-        ):
+        if category == "claim" and not has_support(typed, documents):
             raise ValueError("A claim needs supporting evidence beyond a question, plan, claim or notice.")
 
         return documents
