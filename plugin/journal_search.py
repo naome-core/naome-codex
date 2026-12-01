@@ -3,13 +3,10 @@
 import sqlite3
 from unicodedata import normalize
 
-from journal import CONFIRMED_RESEARCH_FILTER, RESEARCH_ENTRY
+from journal import CONFIRMED_RESEARCH_FILTER, OPTIONAL_INDEX_WRITE_ERRORS, RESEARCH_ENTRY
 
 REFRESH_LIMIT = 2048
-INDEX_UNAVAILABLE = (
-    "no such module: fts5", "no such tokenizer: trigram", "database is locked", "database is busy",
-    "attempt to write a readonly database", "database or disk is full",
-)
+INDEX_UNAVAILABLE = ("no such module: fts5", "no such tokenizer: trigram", *OPTIONAL_INDEX_WRITE_ERRORS)
 
 
 def fold_text(text):

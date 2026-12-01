@@ -3,9 +3,11 @@
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -121,7 +123,21 @@ def check(root):
     assert {e["target"] for e in read("earlier-chat")["inputs"]} == {qa, new_plan}
     hook("PreToolUse", meter, "second-context")
     hook("PostToolUse", meter, "second-context", tool_response=response)
-    assert read("second-context")["inputs"] == [{"role": "question", "target": qb}]
+    second_context = read("second-context")
+    assert second_context["inputs"] == [{"role": "question", "target": qb}]
+    recent = tool("lookup_research", limit=10)
+    recent_ids = [record["record_id"] for record in recent["records"]]
+    assert second_context["record_id"] in recent_ids and stop_id not in recent_ids
+    with closing(sqlite3.connect(env["NAOME_CODEX_STATE"])) as writer, closing(
+        sqlite3.connect(env["NAOME_CODEX_STATE"])
+    ) as reader:
+        writer.execute("DROP INDEX entry_research_receipts")
+        writer.execute("BEGIN IMMEDIATE")
+        assert tool("lookup_research", limit=10) == recent
+        assert reader.execute("SELECT 1 FROM sqlite_master WHERE name='entry_research_receipts'").fetchone() is None
+        writer.rollback()
+        assert tool("lookup_research", limit=10) == recent
+        assert reader.execute("SELECT 1 FROM sqlite_master WHERE name='entry_research_receipts'").fetchone()
     query_card = call(env, "show_research", binding_token=token, query=read("earlier-chat")["record_id"])
     assert query_card["_meta"]["naome/research-block"]["measurement_display"] == {
         "quantity": "latency", "value": "42", "unit": "ms",

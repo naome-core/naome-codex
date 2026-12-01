@@ -11,6 +11,13 @@ RESEARCH_ENTRY = (
 )
 CONFIRMED_RESEARCH_FILTER = "b.project=? AND b.lab=? AND " + RESEARCH_ENTRY.format(row="e")
 CONFIRMED_RESEARCH = " FROM binding b JOIN entry e USING(session) WHERE " + CONFIRMED_RESEARCH_FILTER
+RESEARCH_RECEIPTS_INDEX = (
+    "CREATE INDEX IF NOT EXISTS entry_research_receipts ON entry(session,captured_at) WHERE "
+    + RESEARCH_ENTRY.format(row="entry")
+)
+OPTIONAL_INDEX_WRITE_ERRORS = (
+    "database is locked", "database is busy", "attempt to write a readonly database", "database or disk is full",
+)
 
 SCHEMA = (
     """
@@ -30,6 +37,7 @@ SCHEMA = (
     """,
     "CREATE INDEX IF NOT EXISTS entry_record ON entry(record) WHERE record IS NOT NULL;",
     "CREATE INDEX IF NOT EXISTS entry_pending ON entry(session,offset) WHERE record IS NULL;",
+    RESEARCH_RECEIPTS_INDEX,
     """
     CREATE INDEX IF NOT EXISTS entry_tool_call ON entry(session,json_extract(document,'$.fields.tool_call_id'))
         WHERE event GLOB 'tool:*' AND record IS NOT NULL;
@@ -169,3 +177,35 @@ def open_journal(path):
         prepare_journal(db)
         with db:
             yield db
+
+
+def latest_confirmed_receipts(db, project, lab, limit):
+    index = " INDEXED BY entry_research_receipts"
+
+    def select(using):
+        return db.execute(
+            "SELECT e.record,e.document,e.captured_at"
+            f" FROM binding b JOIN entry e{using} USING(session) WHERE {CONFIRMED_RESEARCH_FILTER}"
+            " ORDER BY e.captured_at DESC,e.rowid DESC LIMIT ?", (project, lab, limit),
+        ).fetchall()
+
+    # Prefer the partial index before the journal has planner statistics.
+    try:
+        return select(index)
+    except sqlite3.OperationalError as error:
+        if str(error) != "no such index: entry_research_receipts":
+            raise
+
+    # Existing journals can add this index without changing their format version.
+    # Do not delay a read behind another process's journal writes.
+    timeout, = db.execute("PRAGMA busy_timeout").fetchone()
+    db.execute("PRAGMA busy_timeout=0")
+    try:
+        db.execute(RESEARCH_RECEIPTS_INDEX)
+    except sqlite3.OperationalError as error:
+        if not any(detail in str(error) for detail in OPTIONAL_INDEX_WRITE_ERRORS):
+            raise
+        index = ""
+    finally:
+        db.execute(f"PRAGMA busy_timeout={timeout}")
+    return select(index)

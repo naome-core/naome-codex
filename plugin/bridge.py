@@ -15,11 +15,11 @@ from pathlib import Path
 
 from claim_review import assess, initial_readings, review, review_correction
 from evidence import ID, KINDS, SUPPORT_ROLES, TARGET_KINDS, reading_value, record_details
-from journal import CONFIRMED_RESEARCH, open_journal
+from journal import latest_confirmed_receipts, open_journal
 from local_paths import CONFIG_DIR, STATE_DIR
 from pinned_evidence import PinnedEvidence
 from protocol_cli import DeliveryError, UnsupportedArchiveLayout, archive_command, archive_file, unsupported_archive, wrong_cli
-from routing import configured_labs, named_lab
+from routing import configured_labs, lab_at, named_lab
 from study import check_route, event_context, parent_reference
 
 BRIDGE_ERRORS = (DeliveryError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.TimeoutExpired)
@@ -142,7 +142,7 @@ class Bridge:
         scope = binding["project"]
         if scope in self.projects:
             labs, _ = self.project_labs(scope)
-            return next((lab for lab in labs.values() if lab["path"] == binding["lab"]), None)
+            return lab_at(labs, binding["lab"])
 
     def configured_snapshot(self, binding, *, required=False):
         lab = self.configured_lab(binding)
@@ -235,7 +235,7 @@ class Bridge:
         if "lab" in arguments:
             lab = named_lab(labs, arguments["lab"])
         elif project == binding["project"] and binding["lab"]:
-            lab = self.configured_lab(binding)
+            lab = lab_at(labs, binding["lab"])
         else:
             lab = labs.get(default)
         if not lab:
@@ -262,7 +262,7 @@ class Bridge:
                     issue = str(error)
                     self.note_turn(db, session, turn, issue=issue)
                     return None, issue
-                lab = next((lab for lab in labs.values() if lab["path"] == chat["default_lab"]), labs.get(default))
+                lab = lab_at(labs, chat["default_lab"]) or labs.get(default)
                 dest = self.register_destination(db, session, project, lab) if lab else None
                 self.note_turn(db, session, turn, dest, lab["name"] if lab else None)
                 row = db.execute("SELECT * FROM turn_route WHERE session=? AND turn=?", (session, turn)).fetchone()
@@ -480,11 +480,7 @@ class Bridge:
         """List locally acknowledged Codex research receipts for this project and lab."""
         self.require_lab(binding["lab"])
         with self.open() as db:
-            rows = db.execute(
-                "SELECT e.record, e.document, e.captured_at" + CONFIRMED_RESEARCH +
-                " ORDER BY e.captured_at DESC, e.rowid DESC LIMIT ?",
-                (binding["project"], binding["lab"], limit),
-            ).fetchall()
+            rows = latest_confirmed_receipts(db, binding["project"], binding["lab"], limit)
             receipts = []
             for row in rows:
                 document = json.loads(row["document"])
