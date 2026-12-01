@@ -19,7 +19,8 @@ from evidence import execution_status, measurement, checked_statement, reading_v
 from project import PROJECT, create_project
 from research_view import inspect_research
 from research_card import (
-    QUESTION_CONTENT_KEY, RECENT_DETAILS_KEY, RESOURCE, TOOL_META, ResourceNotFound, card_data, read_resource, recent_card_data,
+    QUESTION_CONTENT_KEY, RECENT_DETAILS_KEY, RESOURCE, TOOL_META, ResourceNotFound, card_data, read_resource,
+    recent_card_data, research_text,
 )
 
 ERRORS = (DeliveryError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.TimeoutExpired)
@@ -95,8 +96,8 @@ TOOLS = [
          "or pass record_id and optionally view=question.",
          {**LOOKUP_FIELDS, "record_id": {"type": "string"}, "view": {"enum": ["record", "question"]}},
          ["binding_token"], _meta=TOOL_META, annotations=READ_ONLY),
-    tool("inspect_research", "Read a summary or use view=record for provenance. The approved snapshot's question view "
-         "includes coverage reasons and open tasks from earlier assessments.",
+    tool("inspect_research", "Read a summary or use view=record for provenance. The question view uses the approved "
+         "snapshot or directly linked confirmed Codex research and reports its coverage.",
          {**TOKENS, **READ_TARGET, "record_id": {"type": "string"},
           "tool_call_id": {"type": "string", "description": "Tool event in this chat and lab."},
           "view": {"enum": ["summary", "record", "question", "impact", "live_impact"], "default": "summary"}},
@@ -127,7 +128,6 @@ def show_record(bridge, binding, arguments, search):
         content = record.pop("card_content")
         return {**tool_result(record, card=True), "_meta": {QUESTION_CONTENT_KEY: content}}
     fields = record["fields"]
-    summary = fields.get("summary") or fields.get("statement")
     sources = fields.get("sources")
     category = fields.get("category")
     details = {name: record[name] for name in ("inputs", "linked_records", "measurement", "coverage", "review")
@@ -138,7 +138,7 @@ def show_record(bridge, binding, arguments, search):
     reply = tool_result(summary_record)
     reply.update(card_data({**record, "local_record": record["record_id"]},
                            category if isinstance(category, str) else record["kind"], record["title"],
-                           {"summary": summary if isinstance(summary, str) else "",
+                           {"summary": research_text(fields),
                             "sources": [source for source in sources if isinstance(source, str)]
                             if isinstance(sources, list) else []},
                            details))

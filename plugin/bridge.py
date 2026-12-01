@@ -19,10 +19,11 @@ from study import check_route, event_context
 from routing import configured_labs, named_lab
 
 PROTOCOL_VERSION = json.loads(Path(__file__).with_name("protocol-release.json").read_text())["protocol_version"]
-CONFIRMED_RESEARCH = (
-    " FROM binding b JOIN entry e USING(session) WHERE b.project=? AND b.lab=? AND e.record IS NOT NULL "
+CONFIRMED_RESEARCH_FILTER = (
+    "b.project=? AND b.lab=? AND e.record IS NOT NULL "
     "AND (e.event GLOB 'research:*' OR json_extract(e.document,'$.fields.acquisition')='tool_structured_content')"
 )
+CONFIRMED_RESEARCH = " FROM binding b JOIN entry e USING(session) WHERE " + CONFIRMED_RESEARCH_FILTER
 
 
 class DeliveryError(Exception):

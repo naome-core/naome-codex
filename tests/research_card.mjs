@@ -116,6 +116,11 @@ view.receive({structuredContent: {...receiptSearch, hits: [
 ]}});
 assert.deepEqual(view.text(), [[['h2', 'Bestätigtes Ergebnis'], ['p', 'Die Messung wurde wiederholt.']]]);
 assert.equal(view.notice.textContent, 'Durchsucht wurde nur Forschung, die über Codex gespeichert wurde.');
+view.receive({structuredContent: {head, coverage: 'complete', mode: 'lexical', fallback_reason: 'model_unavailable',
+  hits: [{record_id: root, subject: 'Bestätigtes Ergebnis', snippet: 'Die Messung wurde wiederholt.'}]}});
+assert.equal(view.notice.textContent, 'Die semantische Suche war nicht verfügbar. Gesucht wurde nach Stichwörtern.');
+view.receive({structuredContent: {head, coverage: 'index_incomplete', fallback_reason: 'model_unavailable', hits: []}});
+assert.equal(view.notice.textContent, 'Keine Forschungsergebnisse gefunden. Die semantische Suche war nicht verfügbar. Gesucht wurde nach Stichwörtern. Es kann weitere passende Forschungsergebnisse geben.');
 view.receive({isError: true, structuredContent: {display_error: true}});
 assert.equal(view.notice.textContent, 'Die Forschung konnte nicht geöffnet werden.');
 
@@ -148,6 +153,23 @@ assert.deepEqual(question.text(), [[
   ['p', 'Aus früheren Bewertungen sind noch Punkte offen. Die vorhandenen Belege reichen noch nicht für eine belastbare Schlussfolgerung. Check the register against the dated edition.'],
 ]]);
 assert.equal(question.notice.textContent, 'Ein Teil der Forschung ist in dieser Übersicht nicht verfügbar.');
+question.receive({structuredContent: {
+  view: 'question', record_id: root, source: 'codex_archive_receipts', limited_coverage: true,
+  coverage_reasons: ['codex_receipts_only'],
+  records: [
+    {record_id: root, title: 'Wie stark driftet der Detektor?', kind: 'question'},
+    {record_id: related, title: 'Erste Messung', kind: 'occurrence'},
+  ],
+}, _meta: {'naome/question-content': {
+  [root]: {summary: 'Wir vergleichen zwei Positionen.'},
+  [related]: {measurement: {positions: ['4', '8'], unit: 'mm'}},
+}}});
+assert.deepEqual(question.text(), [[
+  ['h2', 'Wie stark driftet der Detektor?'],
+  ['p', 'Wir vergleichen zwei Positionen.'],
+  ['p', 'Die gemessenen Positionen lagen bei 4 und 8 mm.'],
+]]);
+assert.equal(question.notice.textContent, 'Die Übersicht enthält direkt verknüpfte Forschung, die über Codex gespeichert wurde.');
 
 question.deliver({id: 2, method: 'ui/resource-teardown'});
 assert.equal(question.results.hidden, true);

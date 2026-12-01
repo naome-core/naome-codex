@@ -161,6 +161,41 @@ def main():
                 assert lexical["hits"][0]["record_id"] == approved
                 assert len(launches.read_text().splitlines()) == 1
 
+                settings["search"] = {"model": str(root / "absent-checkpoint")}
+                configure()
+                fallback = result(token, "detector")
+                assert fallback["mode"] == "lexical" and fallback["fallback_reason"] == "model_unavailable"
+                assert fallback["head"] == head_a and fallback["hits"] == lexical["hits"]
+                compact = value(env, "lookup_research", binding_token=token, query="detector")
+                assert compact["mode"] == "lexical" and compact["fallback_reason"] == "model_unavailable"
+                exact_without_model = result(token, approved)
+                assert exact_without_model["mode"] == "lexical" and "fallback_reason" not in exact_without_model
+                assert call(token, "detector", mode="semantic")["isError"]
+
+                # The paths exist, but the released CLI cannot start this as a Python executable.
+                checkpoint = root / "checkpoint"
+                checkpoint.mkdir()
+                python = root / "unusable.exe"
+                python.write_bytes(b"not an executable")
+                settings["search"] = {"model": str(checkpoint), "python": str(python)}
+                configure()
+                fallback = result(token, "detector")
+                assert fallback["hits"] == lexical["hits"] and fallback["fallback_reason"] == "model_unavailable"
+                worker = launches.read_text()
+                explicit = call(token, "detector", mode="hybrid")
+                assert explicit["isError"] and "search model or its Python runtime" in explicit["content"][0]["text"]
+                assert "structuredContent" not in explicit
+                assert launches.read_text() == worker
+                # An unavailable approved head stays an error even when the model also fails.
+                lab_a_settings["search_head"] = "1:0:" + "f" * 64
+                configure()
+                rejected = call(token, "detector")
+                assert rejected["isError"] and "structuredContent" not in rejected
+                assert approved not in json.dumps(rejected)
+                lab_a_settings["search_head"] = head_a
+                del settings["search"]
+                configure()
+
                 model = os.environ.get("NAOME_TEST_SEARCH_MODEL")
                 if model:
                     settings["search"] = {"model": model}
@@ -175,8 +210,10 @@ def main():
                     native_worker = launches.read_text()
                     hybrid = result(token, "detector drift")
                     assert hybrid["mode"] == "hybrid" and hybrid["hits"][0]["record_id"] == approved
+                    assert "fallback_reason" not in hybrid
                     assert launches.read_text() == native_worker
                     print("PASS: an offline German paraphrase and hybrid query found the approved result.")
+                    del settings["search"]
 
                 lab_settings = settings["projects"]["calibration"]["labs"]["B"]
                 lab_settings["search_head"] = ""

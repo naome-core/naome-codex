@@ -67,6 +67,8 @@ def main():
         }))
 
         removed = project["labs"].pop("B")
+        # Recovery uses the real executable directly. The failure injector is only needed while B is held.
+        settings["nao"] = str(NAO)
         config.write_text(json.dumps(settings))
         hold.unlink()
         assert tool_event("two", "unconfigured") == {}
@@ -76,7 +78,8 @@ def main():
         late = tool_event("two", "late")
         assert late == {} and tool_event("two", "late") == late
         assert value(env, "inspect_research", error=True, binding_token=a2, tool_call_id="late")
-        assert value(env, "retry_research_delivery", binding_token=a2)["chat_pending_local"] == 0
+        recovered = value(env, "retry_research_delivery", binding_token=a2)
+        assert recovered["chat_pending_local"] == 0, recovered
 
         selected = value(env, "list_recent_research", binding_token=a2, lab="B")["records"][0]
         assert selected["title"] == "Evidence for B"

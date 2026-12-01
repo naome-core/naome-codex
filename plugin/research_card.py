@@ -52,6 +52,14 @@ def measurement_display(reading):
     return {"quantity": reading["quantity"], "value": str(reading["value"]), "unit": reading["unit"]}
 
 
+def research_text(fields):
+    for key in ("summary", "statement", "reason", "note", "result", "detail"):
+        value = fields.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
 def card_data(receipt, category, title, fields, details):
     record_id = receipt["local_record"]
     if not isinstance(record_id, str) or not ID.fullmatch(record_id):

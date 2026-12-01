@@ -4,11 +4,12 @@ import json
 import re
 import time
 
-from archive_search import TIMEOUT, approved_snapshot, matches_scope, recheck_read, recheck_review, search_runtime
-from bridge import DeliveryError
+from archive_search import (TIMEOUT, approved_snapshot, configured_snapshot, matches_scope,
+                            recheck_read, recheck_review, search_runtime)
+from bridge import CONFIRMED_RESEARCH, CONFIRMED_RESEARCH_FILTER, DeliveryError
 from claim_review import live_impact, review
 from evidence import ID, reading_value, record_details
-from research_card import measurement_display
+from research_card import measurement_display, research_text, summary_preview
 
 LIMIT = 64
 TASK_LIMIT = 16
@@ -100,22 +101,19 @@ def carried_task(task, visible):
             **{name: key[name] for name in ("argument", "condition") if key.get(name) in visible}}
 
 
-def question_card_content(rows, pinned):
+def question_card_content(rows, read_document):
     candidates = [row for row in rows if row["kind"] in CARD_TEXT_KINDS]
     candidates.sort(key=lambda row: CARD_TEXT_KINDS.index(row["kind"]))
     content = {}
     for row in candidates[:CARD_TEXT_LIMIT]:
         identifier = row["record_id"]
-        document = pinned.document(identifier)
+        document = read_document(identifier)
         if document is None:
             continue
-        fields = document["fields"]
         display = {}
-        for key in ("summary", "statement", "reason", "note", "result", "detail"):
-            value = fields.get(key)
-            if isinstance(value, str) and value.strip():
-                display["summary"] = value
-                break
+        text = research_text(document["fields"])
+        if text:
+            display["summary"] = text
         if row["kind"] == "occurrence":
             try:
                 display["measurement"] = measurement_display(reading_value(document))
@@ -124,6 +122,52 @@ def question_card_content(rows, pinned):
         if display:
             content[identifier] = display
     return content
+
+
+def journal_question(bridge, target, root, scope, include_question_content):
+    if scope != target["project"]:
+        raise ValueError("No confirmed Codex question at this ID in the selected scope.")
+    select = "SELECT e.record, e.document"
+    destination = (target["project"], target["lab"])
+    reasons = {"codex_receipts_only"}
+    with bridge.open() as db:
+        db.execute("BEGIN")
+        question = db.execute(select + CONFIRMED_RESEARCH + " AND e.record=? LIMIT 1",
+                              (*destination, root)).fetchone()
+        document = json.loads(question["document"]) if question else None
+        if not document or document["kind"] != "question":
+            raise ValueError("No confirmed Codex question at this ID in the selected scope.")
+        # Walk the link and record indexes before filtering journal destinations.
+        related = db.execute(
+            select + ", MAX(e.rowid) AS latest FROM "
+            "(SELECT owner AS record FROM journal_link WHERE target=? "
+            "UNION SELECT target FROM journal_link WHERE owner=?) links "
+            "CROSS JOIN entry e ON e.record=links.record CROSS JOIN binding b ON b.session=e.session "
+            "WHERE " + CONFIRMED_RESEARCH_FILTER + " AND e.record<>? "
+            "GROUP BY e.record ORDER BY latest DESC LIMIT ?",
+            (root, root, *destination, root, LIMIT),
+        ).fetchall()
+        if len(related) == LIMIT:
+            reasons.add("display_limit")
+        documents = {root: document}
+        documents.update((row["record"], json.loads(row["document"])) for row in related[:LIMIT - 1])
+        rows = []
+        for identifier, doc in documents.items():
+            inputs = [edge for edge in doc["inputs"] if edge["target"] in documents]
+            if len(inputs) != len(doc["inputs"]):
+                reasons.add("linked_records_omitted")
+            row = {"record_id": identifier, "kind": doc["kind"], "title": doc["subject"],
+                   "text": summary_preview(research_text(doc["fields"])), "inputs": inputs}
+            if doc["kind"] == "claim":
+                row["review"] = review(db, target, identifier, doc)
+                if row["review"]["limited_coverage"]:
+                    reasons.add("claim_review_incomplete")
+            rows.append(row)
+    report = {"source": "codex_archive_receipts", "scope": scope, "records": rows,
+              "limited_coverage": True, "coverage_reasons": sorted(reasons)}
+    if include_question_content:
+        report["card_content"] = question_card_content(rows, documents.get)
+    return report
 
 
 def inspect_research(bridge, binding, arguments, session, *, include_question_content=False):
@@ -164,8 +208,12 @@ def inspect_research(bridge, binding, arguments, session, *, include_question_co
         recheck_review(bridge, target, arguments, session)
         return {**result, **receipt}
 
-    snapshot = approved_snapshot(bridge, target)
+    snapshot = configured_snapshot(bridge, target) if view == "question" else approved_snapshot(bridge, target)
     head, scope, executable = snapshot
+    if head is None:
+        data = journal_question(bridge, target, root, scope, include_question_content)
+        recheck_read(target, arguments, session, snapshot)
+        return {**result, **data}
     # Exact lookups need no model and each request carries its own snapshot and scope.
     session.connect(executable, target, *search_runtime(bridge))
     deadline = time.monotonic() + TIMEOUT
@@ -198,7 +246,7 @@ def inspect_research(bridge, binding, arguments, session, *, include_question_co
                     data["coverage_reasons"].append("claim_review_incomplete")
                     data["limited_coverage"] = True
         if include_question_content:
-            result["card_content"] = question_card_content(data["records"], pinned)
+            result["card_content"] = question_card_content(data["records"], pinned.document)
     else:
         native = bridge.call(target["lab"], "impact", head, root, "--compact", "--budget", "512",
                              executable=executable, timeout=8)

@@ -26,6 +26,25 @@ VECTOR_BUDGET = 5000
 RESPONSE_LIMIT = 128 * 1024
 COVERAGE = ("index_complete", "semantic_index_complete", "limited_coverage", "vector_budget_exhausted", "query_limited")
 WORD = re.compile(r"\w+")
+# Protocol 0.1.11 puts these model failures in the generic command_failed envelope.
+MODEL_ERRORS = {
+    "locate local EmbeddingGemma 2 weights",
+    "expected a local EmbeddingGemma 2 model directory",
+    "start the local EmbeddingGemma 2 Python worker",
+    "EmbeddingGemma 2 worker",
+    "EmbeddingGemma 2 worker closed or exceeded its response budget",
+    "EmbeddingGemma 2 worker timed out or closed",
+    "invalid EmbeddingGemma 2 worker response",
+    "missing EmbeddingGemma 2 fingerprint",
+    "invalid EmbeddingGemma 2 fingerprint",
+    "unexpected EmbeddingGemma 2 dimensions",
+    "this build lacks the semantic-search Cargo feature",
+}
+
+
+class SearchModelUnavailable(DeliveryError):
+    def __init__(self):
+        super().__init__("The local NAOME search model or its Python runtime is unavailable.")
 
 
 def missing_search_session(executable, directory):
@@ -143,7 +162,11 @@ class SearchSession:
                 raise ValueError("Invalid native search response.")
             if unsupported_archive(response):
                 raise UnsupportedArchiveLayout()
-            if isinstance(response.get("error"), str):
+            message = response.get("error")
+            if isinstance(message, str):
+                if (mode != "lexical" and response.get("code") == "command_failed"
+                        and message.partition(":")[0] in MODEL_ERRORS):
+                    raise SearchModelUnavailable()
                 raise DeliveryError("NAOME could not search the approved snapshot with the selected local runtime.")
             report = response["ok"]
             if (not isinstance(report, dict) or report.get("head") != head or report.get("mode") != mode
@@ -255,15 +278,30 @@ def search_research(bridge, binding, arguments, session):
                 "coverage": "limited", "limited_coverage": True}
 
     model, python = search_runtime(bridge)
+    automatic = mode == "auto"
     if exact:
         mode = "lexical"
-    elif mode == "auto":
+    elif automatic:
         mode = "hybrid" if model else "lexical"
     if mode != "lexical" and not model:
         raise DeliveryError("Configure a local search.model to run semantic or hybrid search.")
+
+    fallback = mode != "lexical" and (
+        not Path(model).is_dir() or (python is not None and not Path(python).is_file())
+    )
+    if fallback:
+        if not automatic:
+            raise SearchModelUnavailable()
+        mode = "lexical"
     deadline = time.monotonic() + TIMEOUT
     session.connect(executable, binding, model, python)
-    report = session.find(head, scope, query, mode, limit, deadline, prepare=mode != "lexical")
+    try:
+        report = session.find(head, scope, query, mode, limit, deadline, prepare=mode != "lexical")
+    except SearchModelUnavailable:
+        if not automatic:
+            raise
+        mode, fallback = "lexical", True
+        report = session.find(head, scope, query, mode, limit, deadline)
 
     candidates = [hit for hit in report["hits"] if matches_scope(hit, scope)]
     verified = {hit["id"]: True for hit in candidates}
@@ -299,6 +337,7 @@ def search_research(bridge, binding, arguments, session):
         coverage = "limited"
     return {"project": selected["project_name"], "lab": selected["lab_name"], "head": head, "scope": scope,
             "mode": mode, "hits": hits, "coverage": coverage,
+            **({"fallback_reason": "model_unavailable"} if fallback else {}),
             **{key: report[key] for key in COVERAGE}}
 
 

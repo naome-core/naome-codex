@@ -88,6 +88,32 @@ def main():
         foreign_token, _ = prompt(env, other, "foreign-chat", "one")
         foreign = value(env, "capture_research", binding_token=foreign_token, category="question",
                         title="Foreign question", summary="Private study", sources=[])["local_record"]
+        foreign_ref = value(env, "capture_research", binding_token=foreign_token, category="hypothesis",
+                            title="Foreign result about a public question", summary="Private finding",
+                            sources=[], linked_records=[q])["local_record"]
+        assert foreign_ref
+        local = inspect(q, "question")
+        assert local["source"] == "codex_archive_receipts" and "head" not in local
+        assert local["limited_coverage"] and "codex_receipts_only" in local["coverage_reasons"]
+        rows = {row["record_id"]: row for row in local["records"]}
+        assert local["records"][0]["record_id"] == q
+        assert {q, plan, measured, claim} <= rows.keys()
+        assert rows[plan]["inputs"] == [link("question", q)]
+        assert rows[claim]["review"]["state"] == "needs_review"
+        assert event not in json.dumps(local) and foreign_ref not in json.dumps(local)
+        assert {notice, generic}.isdisjoint(rows)
+        no_snapshot_card = call(env, "show_research", binding_token=token, view="question", record_id=q)
+        assert not no_snapshot_card["isError"] and no_snapshot_card["structuredContent"] == local
+        content = no_snapshot_card["_meta"]["naome/question-content"]
+        assert content[q]["summary"] == "Does the detector drift?"
+        assert content[measured]["measurement"] == {"positions": ["-1", "12"], "unit": "um"}
+        invalid_question = call(env, "show_research", binding_token=token, view="question", record_id=foreign)
+        assert invalid_question["isError"] and foreign not in json.dumps(invalid_question)
+        study["search_scope"] = "foreign"
+        configure()
+        assert value(env, "inspect_research", error=True, binding_token=token, view="question", record_id=q)
+        del study["search_scope"]
+        configure()
         for invalid in [
             {"category": "claim", "inputs": [link("question", q)]},
             {"category": "claim", "inputs": [link("source-input", q)]},
@@ -105,6 +131,11 @@ def main():
         document.write_text(json.dumps({"kind": "claim", "subject": "Secret claim", "scope": "foreign",
                                         "fields": {}, "inputs": [link("question", q), link("reading", measured)]}))
         foreign_claim = cli(lab, "put", document)
+        reason = "Several early samples were duplicated during transcription."
+        document.write_text(json.dumps({"kind": "notice", "subject": "Correction to earlier samples", "scope": "study",
+                                        "fields": {"action": "correct-input", "summary": "  ", "reason": reason},
+                                        "inputs": [link("target", foreign)]}))
+        peer_notice = cli(lab, "put", document)
         head = cli(lab, "snapshot", "With correction", "--parent", old_head)
         study["search_head"] = head
         configure()
@@ -112,7 +143,10 @@ def main():
         ids = {item["record_id"] for item in graph["records"]}
         assert {q, plan, event, source, measured, outside, claim, notice} <= ids, graph
         assert graph["limited_coverage"] and "scope_filtered" in graph["coverage_reasons"]
-        assert foreign_claim not in json.dumps(graph)
+        assert foreign_claim not in json.dumps(graph) and graph["source"] == "protocol_snapshot"
+        notice_card = call(env, "show_research", binding_token=token, record_id=peer_notice)
+        assert not notice_card["isError"] and notice_card["structuredContent"]["summary"] == reason
+        assert notice_card["_meta"]["naome/research-block"]["summary"] == reason
         impact = inspect(notice, "impact")
         assert impact["advisory"] and measured in impact["by_kind"]["occurrence"] and claim in impact["by_kind"]["claim"]
         assert outside in impact["outside_scope"]["occurrence"] and foreign_claim not in json.dumps(impact)
@@ -135,6 +169,12 @@ def main():
         deferred = value(env, "capture_research", binding_token=token, category="claim", title="Queued claim",
                          summary="One supporting observation.", inputs=[link("occurrence", source)], sources=[])
         assert not deferred["local_record"] and deferred["pending_local"] == 1
+        del study["search_head"]
+        configure()
+        waiting = inspect(other_q, "question")
+        assert [row["record_id"] for row in waiting["records"]] == [other_q]
+        assert "Queued claim" not in json.dumps(waiting)
+        study["search_head"] = old_head
         settings["nao"] = str(NAO)
         configure()
         token, _ = prompt(env, workspace, "graph", "two")
