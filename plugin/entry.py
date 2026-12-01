@@ -12,12 +12,12 @@ from pathlib import Path
 from acquisition import read_measurement_file
 from agent_view import recent_view, record_view, search_view, write_view
 from study import begin_tool, resume_study
-from archive_search import MAX_HITS, MODES, QUERY_LIMIT, SearchSession, recheck_review, search_research
+from archive_search import MAX_HITS, MODES, QUERY_LIMIT, RECEIPT_SOURCE, SearchSession, recheck_review, search_research
 from bridge import Bridge, DeliveryError, digest, encode
 from claim_review import assess, validate_replacement
 from evidence import execution_status, measurement, checked_statement, reading_value, COVERAGE_SCHEMA, ID, KINDS, RESEARCH_FIELDS, record_details, research_fields, research_inputs
 from project import PROJECT, create_project
-from research_view import inspect_research
+from research_view import exact_search_record, inspect_research
 from research_card import (
     QUESTION_CONTENT_KEY, RECENT_DETAILS_KEY, RESOURCE, TOOL_META, ResourceNotFound, card_data, read_resource,
     recent_card_data, research_text,
@@ -39,6 +39,7 @@ SEARCH_QUERY = {"type": "string", "maxLength": QUERY_LIMIT,
                 "description": "A question, keywords, or a complete record ID."}
 LOOKUP_FIELDS = {
     **TOKENS, **READ_TARGET, "query": SEARCH_QUERY, "mode": {"type": "string", "enum": list(MODES)},
+    "source": {"enum": [RECEIPT_SOURCE], "description": "Search confirmed Codex receipts in the selected lab and scope."},
     "limit": {"type": "integer", "minimum": 1, "maximum": MAX_HITS,
               "description": "Maximum results. Defaults to one for recent records or five for a query."},
 }
@@ -85,15 +86,15 @@ TOOLS = [
          "Set remember only when the user wants it as this chat's default lab.",
          {**TOKENS, "lab": LAB, "remember": {"type": "boolean", "default": False}},
          ["binding_token", "lab"], annotations={"readOnlyHint": False, "openWorldHint": False}),
-    tool("resume_research", "Use a confirmed question and optionally its plan from this chat and lab for this turn.",
+    tool("resume_research", "Continue a confirmed question from this project and lab, with an optional plan from this chat.",
          {**TOKENS, "question": {"type": "string"}, "plan": {"type": "string"}},
          ["binding_token", "question"], annotations=RECORD_ANNOTATIONS),
-    tool("lookup_research", "Read recent receipts or search an approved snapshot. Without a snapshot, queries use "
-         "keyword or exact ID search across confirmed Codex research in the selected lab and scope.",
+    tool("lookup_research", "Read recent receipts or search an approved snapshot. Select source=codex_archive_receipts "
+         "to search confirmed Codex research in the selected lab and scope. Used automatically without a snapshot.",
          {**LOOKUP_FIELDS, "detail": DETAIL, "display": {"type": "boolean", "default": False}},
          ["binding_token"], annotations=READ_ONLY),
-    tool("show_research", "Display an inline research card. Browse recent receipts, search with query, "
-         "or pass record_id and optionally view=question.",
+    tool("show_research", "Display an inline research card. An exact ID query opens the matching record card. "
+         "Browse recent receipts, search with query, or pass record_id and optionally view=question.",
          {**LOOKUP_FIELDS, "record_id": {"type": "string"}, "view": {"enum": ["record", "question"]}},
          ["binding_token"], _meta=TOOL_META, annotations=READ_ONLY),
     tool("inspect_research", "Read a summary or use view=record for provenance. The question view uses the approved "
@@ -127,6 +128,10 @@ def show_record(bridge, binding, arguments, search):
     if view == "question":
         content = record.pop("card_content")
         return {**tool_result(record, card=True), "_meta": {QUESTION_CONTENT_KEY: content}}
+    return record_card(record)
+
+
+def record_card(record):
     fields = record["fields"]
     sources = fields.get("sources")
     category = fields.get("category")
@@ -200,12 +205,13 @@ def do_tool(name, arguments, search):
         return tool_result({**destination, **bridge.status(binding, include_chat=True)})
     if name == "list_recent_research":
         limit = arguments.get("limit", 1)
-        if not (arguments.keys() <= {"binding_token", "limit", *READ_TARGET}
+        if not (arguments.keys() <= {"binding_token", "limit", "source", *READ_TARGET}
+                and ("source" not in arguments or arguments["source"] == RECEIPT_SOURCE)
                 and type(limit) is int and 1 <= limit <= MAX_RECENT_RECORDS):
             raise ValueError("Invalid recent research arguments.")
         target = bridge.read_destination(binding, arguments)
         receipt = {"project": target["project_name"], "lab": target["lab_name"],
-                   "source": "codex_archive_receipts", "records": bridge.recent_research(target, limit)}
+                   "source": RECEIPT_SOURCE, "records": bridge.recent_research(target, limit)}
         recheck_review(bridge, target, arguments, search)
         if not display:
             return tool_result(recent_view(receipt) if compact else receipt)
@@ -217,9 +223,14 @@ def do_tool(name, arguments, search):
             reply["_meta"] = {RECENT_DETAILS_KEY: details}
         return reply
     if name == "search_research":
-        result = search_research(bridge, bridge.read_destination(binding, arguments), arguments, search)
+        target = bridge.read_destination(binding, arguments)
+        result = search_research(bridge, target, arguments, search, for_card=show)
+        hits = result["hits"]
+        if (show and len(hits) == 1 and hits[0].get("exact_id") is True
+                and hits[0]["record_id"] == arguments["query"].strip()):
+            return record_card(exact_search_record(bridge, target, arguments, search, result))
         reply = tool_result(search_view(result) if compact else result)
-        if show or (display and (result["hits"] or result["coverage"] != "complete")):
+        if show or (display and (hits or result["coverage"] != "complete")):
             reply["structuredContent"] = result
         return reply
     if name == "inspect_research":

@@ -4,7 +4,7 @@ import json
 import re
 import time
 
-from archive_search import (TIMEOUT, approved_snapshot, configured_snapshot, matches_scope,
+from archive_search import (RECEIPT_SOURCE, TIMEOUT, approved_snapshot, configured_snapshot, matches_scope,
                             recheck_read, recheck_review, search_runtime)
 from bridge import CONFIRMED_RESEARCH, CONFIRMED_RESEARCH_FILTER, DeliveryError
 from claim_review import live_impact, review
@@ -21,7 +21,7 @@ NATIVE_COVERAGE_REASONS = {
 }
 
 
-def receipt_view(bridge, target, identifier):
+def receipt_view(bridge, target, identifier, *, journal_only=False):
     args = (target["project"], target["lab"])
     with bridge.open() as db:
         db.execute("BEGIN")
@@ -39,16 +39,43 @@ def receipt_view(bridge, target, identifier):
         document = json.loads(row["document"])
         status = {}
         if document["kind"] == "claim":
-            status["review"] = review(db, target, identifier, document, bridge.review_snapshot(target))
+            snapshot = None if journal_only else bridge.review_snapshot(target)
+            status["review"] = review(db, target, identifier, document, snapshot)
     fields = document["fields"]
     dependents = []
     for item in incoming[:LIMIT]:
         citing = json.loads(item["document"])
         dependents.append({"record_id": item["record"], "kind": citing["kind"], "title": citing["subject"],
                            "roles": sorted({edge["role"] for edge in citing["inputs"] if edge["target"] == identifier})})
-    return {"source": "codex_archive_receipts", "kind": document["kind"], "title": document["subject"],
+    return {"source": RECEIPT_SOURCE, "kind": document["kind"], "title": document["subject"],
             "fields": fields, **status, **record_details(document), "dependents": dependents,
             "limited_coverage": len(incoming) > LIMIT, "captured_at": row["captured_at"].replace(" ", "T") + "Z"}
+
+
+def snapshot_record(pinned, identifier):
+    document = pinned.document(identifier) if pinned else None
+    if not document:
+        return None
+    links = document["inputs"]
+    visible = [edge for edge in links[:LIMIT] if pinned.document(edge["target"])]
+    return {"source": "protocol_snapshot", "head": pinned.head, "scope": pinned.scope,
+            "kind": document["kind"], "title": document["subject"], "fields": document["fields"],
+            "inputs": visible, "linked_records": list(dict.fromkeys(edge["target"] for edge in visible)),
+            "limited_coverage": len(visible) != len(links)}
+
+
+def exact_search_record(bridge, target, arguments, session, report):
+    identifier = report["hits"][0]["record_id"]
+    snapshot = configured_snapshot(bridge, target)
+    if report.get("source") == RECEIPT_SOURCE:
+        data = receipt_view(bridge, target, identifier, journal_only=True)
+    else:
+        data = snapshot_record(bridge.review_snapshot(target), identifier)
+    if data is None:
+        raise DeliveryError("The record could no longer be read in the selected search source.")
+    selected = recheck_read(target, arguments, session, snapshot)
+    return {"project": selected["project_name"], "lab": selected["lab_name"], "record_id": identifier,
+            "view": "record", "scope": report["scope"], **data}
 
 
 def question_view(report, root, head, scope):
@@ -163,7 +190,7 @@ def journal_question(bridge, target, root, scope, include_question_content):
                 if row["review"]["limited_coverage"]:
                     reasons.add("claim_review_incomplete")
             rows.append(row)
-    report = {"source": "codex_archive_receipts", "scope": scope, "records": rows,
+    report = {"source": RECEIPT_SOURCE, "scope": scope, "records": rows,
               "limited_coverage": True, "coverage_reasons": sorted(reasons)}
     if include_question_content:
         report["card_content"] = question_card_content(rows, documents.get)
@@ -193,18 +220,11 @@ def inspect_research(bridge, binding, arguments, session, *, include_question_co
     bridge.require_lab(target["lab"])
     if view in ("record", "live_impact"):
         receipt = (receipt_view(bridge, target, root) if view == "record" else
-                   {"source": "codex_archive_receipts", **live_impact(bridge, target, root)})
+                   {"source": RECEIPT_SOURCE, **live_impact(bridge, target, root)})
         if receipt is None:
-            pinned = bridge.review_snapshot(target)
-            document = pinned.document(root) if pinned else None
-            if not document:
+            receipt = snapshot_record(bridge.review_snapshot(target), root)
+            if receipt is None:
                 raise ValueError("No confirmed receipt or readable record in the approved snapshot and scope.")
-            links = document["inputs"]
-            visible = [edge for edge in links[:LIMIT] if pinned.document(edge["target"])]
-            receipt = {"source": "protocol_snapshot", "head": pinned.head, "scope": pinned.scope,
-                       "kind": document["kind"], "title": document["subject"], "fields": document["fields"],
-                       "inputs": visible, "linked_records": list(dict.fromkeys(e["target"] for e in visible)),
-                       "limited_coverage": len(visible) != len(links)}
         recheck_review(bridge, target, arguments, session)
         return {**result, **receipt}
 

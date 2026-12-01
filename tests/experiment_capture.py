@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from integration import NAO, cli, initialize, invoke, prompt, value
+from integration import NAO, call, cli, initialize, invoke, prompt, value
 
 
 def check(root):
@@ -105,8 +105,25 @@ def check(root):
     assert {e["target"] for e in read("delayed")["inputs"]} == {qb, mb}
     turn = "continue"
     assert read("resumed")["record_id"] in {r["record_id"] for r in tool("lookup_research", limit=10)["records"]}
-    other_token, _ = prompt(env, work, "other-chat", "start")
-    assert value(env, "resume_research", binding_token=other_token, question=qa, error=True)
+    original = chat, turn, token
+    chat, turn = "other-chat", "start"
+    token, _ = prompt(env, work, chat, turn)
+    assert "selected chat and lab" in tool("resume_research", question=qa, plan=ma, error=True)
+    assert tool("resume_research", question=qa) == {"question": qa}
+    new_plan = capture("method", "Repeat the prior experiment")["local_record"]
+    assert tool("inspect_research", record_id=new_plan)["inputs"] == [{"role": "question", "target": qa}]
+    hook("PreToolUse", meter, "earlier-chat")
+    assert tool("resume_research", question=qb) == {"question": qb}
+    hook("PostToolUse", meter, "earlier-chat", tool_response=response)
+    assert {e["target"] for e in read("earlier-chat")["inputs"]} == {qa, new_plan}
+    hook("PreToolUse", meter, "second-context")
+    hook("PostToolUse", meter, "second-context", tool_response=response)
+    assert read("second-context")["inputs"] == [{"role": "question", "target": qb}]
+    query_card = call(env, "show_research", binding_token=token, query=read("earlier-chat")["record_id"])
+    assert query_card["_meta"]["naome/research-block"]["measurement_display"] == {
+        "quantity": "latency", "value": "42", "unit": "ms",
+    }
+    chat, turn, token = original
 
     # Pin the file bytes in the journal on capture. Delivery must not reopen the live workspace file.
     file = work / "probe.json"

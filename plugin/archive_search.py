@@ -11,13 +11,14 @@ from heapq import nlargest
 from operator import itemgetter
 from pathlib import Path
 from threading import Thread
-from unicodedata import normalize
 
 from bridge import (Bridge, CONFIRMED_RESEARCH, DeliveryError, ID, UnsupportedArchiveLayout,
                     archive_command, encode, unsupported_archive, wrong_cli)
+from journal_search import candidate_query, fold_text, indexed_rows
 from research_card import summary_preview
 
 MODES = ("auto", "lexical", "semantic", "hybrid")
+RECEIPT_SOURCE = "codex_archive_receipts"
 QUERY_LIMIT = 1200
 MAX_HITS = 10
 TIMEOUT = 25
@@ -223,14 +224,9 @@ def matches_scope(hit, scope):
             and isinstance(hit.get("id"), str) and ID.fullmatch(hit["id"]))
 
 
-def ranked_receipts(rows, query):
-    def folded(text):
-        return normalize("NFC", text.casefold())
-
-    phrase = folded(query)
-    terms = set(WORD.findall(phrase))
+def ranked_receipts(rows, phrase, terms):
     for row in rows:
-        title, summary = folded(row["subject"]), folded(row["summary"] or "")
+        title, summary = fold_text(row["subject"]), fold_text(row["summary"] or "")
         title_terms = terms.intersection(WORD.findall(title))
         summary_terms = terms.intersection(WORD.findall(summary))
         phrase_match = 2 if phrase in title else int(phrase in summary)
@@ -250,18 +246,25 @@ def receipt_hits(bridge, binding, query, exact, limit):
         if exact:
             matches = db.execute(select + CONFIRMED_RESEARCH + " AND e.record=? LIMIT 1", (*params, query)).fetchall()
         else:
+            phrase = fold_text(query)
+            terms = set(WORD.findall(phrase))
+            match = candidate_query(phrase, terms)
             # The maximum rowid supplies the latest receipt when multiple chats acknowledged one ID.
-            rows = db.execute(select + ", MAX(e.rowid) AS receipt_order" + CONFIRMED_RESEARCH +
-                              " GROUP BY e.record", params)
-            matches = [row for _, row in nlargest(limit, ranked_receipts(rows, query), key=itemgetter(0))]
+            select += ", MAX(e.rowid) AS receipt_order"
+            rows = indexed_rows(db, params, select, match) if match is not None else None
+            if rows is None:
+                rows = db.execute(select + CONFIRMED_RESEARCH + " GROUP BY e.record", params)
+            matches = [row for _, row in nlargest(limit, ranked_receipts(rows, phrase, terms), key=itemgetter(0))]
     return [{"record_id": row["record"], "kind": row["kind"], "subject": row["subject"],
              "snippet": summary_preview(row["summary"] or ""), "exact_id": exact} for row in matches]
 
 
-def search_research(bridge, binding, arguments, session):
+def search_research(bridge, binding, arguments, session, *, for_card=False):
     query, mode, limit = arguments.get("query"), arguments.get("mode", "auto"), arguments.get("limit", 5)
-    if not (arguments.keys() <= {"binding_token", "query", "mode", "limit", "project", "lab"}
+    source = arguments.get("source")
+    if not (arguments.keys() <= {"binding_token", "query", "mode", "limit", "project", "lab", "source"}
             and isinstance(query, str) and 0 < len(query.strip()) <= QUERY_LIMIT and "\0" not in query
+            and ("source" not in arguments or source == RECEIPT_SOURCE)
             and mode in MODES and type(limit) is int and 1 <= limit <= MAX_HITS):
         raise ValueError("Invalid research search arguments.")
     snapshot = configured_snapshot(bridge, binding)
@@ -269,12 +272,12 @@ def search_research(bridge, binding, arguments, session):
     bridge.require_lab(binding["lab"])
     query = query.strip()
     exact = ID.fullmatch(query) is not None
-    if head is None:
+    if head is None or source == RECEIPT_SOURCE:
         # Journal receipts belong only to the project scope they were written under.
         hits = receipt_hits(bridge, binding, query, exact, limit) if scope == binding["project"] else []
         selected = recheck_read(binding, arguments, session, snapshot)
         return {"project": selected["project_name"], "lab": selected["lab_name"], "scope": scope,
-                "source": "codex_archive_receipts", "mode": "lexical", "hits": hits,
+                "source": RECEIPT_SOURCE, "mode": "lexical", "hits": hits,
                 "coverage": "limited", "limited_coverage": True}
 
     model, python = search_runtime(bridge)
@@ -304,11 +307,14 @@ def search_research(bridge, binding, arguments, session):
         report = session.find(head, scope, query, mode, limit, deadline)
 
     candidates = [hit for hit in report["hits"] if matches_scope(hit, scope)]
+    card_record = (for_card and exact and len(candidates) == 1
+                   and candidates[0]["id"] == query and candidates[0].get("exact_id") is True)
     verified = {hit["id"]: True for hit in candidates}
     hits = []
     for hit in candidates:
         links = []
-        candidate_links = hit.get("links")
+        # An exact card reads the full record and verifies its links through the same snapshot.
+        candidate_links = None if card_record else hit.get("links")
         for link in candidate_links[:8] if isinstance(candidate_links, list) else ():
             if not isinstance(link, dict) or not isinstance(link.get("role"), str):
                 continue

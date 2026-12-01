@@ -290,8 +290,8 @@ def main():
         assert [hit["record_id"] for hit in matches["hits"]] == [record]
         assert not matches["hits"][0]["exact_id"]
         shown = call_tool("show_research", reader, query=record)
-        assert not shown["isError"] and shown["structuredContent"]["hits"][0]["exact_id"]
-        assert shown["structuredContent"]["hits"][0]["record_id"] == record
+        assert not shown["isError"] and shown["structuredContent"]["record_id"] == record
+        assert shown["_meta"]["naome/research-block"]["summary"] == summary.strip()
         pending_search = call_tool("lookup_research", reader, query="Deferred")
         assert not pending_search["isError"] and json.loads(pending_search["content"][0]["text"])["hits"] == []
         other_record = other["structuredContent"]["record_id"]
@@ -349,7 +349,11 @@ def main():
         assert (selected["project"], selected["lab"]) == ("other-research", "default")
         assert [item["record_id"] for item in selected["records"]] == [other_record]
         search = call_tool("search_research", reader, query=other_record, **other_target)["structuredContent"]
-        assert search == call_tool("show_research", reader, query=other_record, **other_target)["structuredContent"]
+        pinned_card = call_tool("show_research", reader, query=other_record, **other_target)
+        assert pinned_card["structuredContent"]["record_id"] == other_record
+        pinned_card_details = json.loads(pinned_card["content"][0]["text"])
+        assert (pinned_card_details["source"], pinned_card_details["head"], pinned_card_details["scope"]) == (
+            "protocol_snapshot", other_head, "desk-research")
         assert search == call_tool("lookup_research", reader, query=other_record, display=True, **other_target)["structuredContent"]
         assert search["project"] == "other-research" and search["hits"][0]["record_id"] == other_record
         background = call_tool("lookup_research", reader, query=other_record, detail="full", **other_target)
@@ -369,6 +373,27 @@ def main():
         assert not excluded["isError"]
         excluded_report = json.loads(excluded["content"][0]["text"])
         assert excluded_report["head"] == own_head and excluded_report["hits"] == []
+        latest = recovered["local_record"]
+        source = "codex_archive_receipts"
+        for query in ("Deferred locally", latest):
+            explicit = call_tool("lookup_research", reader, query=query, source=source)
+            assert not explicit["isError"]
+            report = json.loads(explicit["content"][0]["text"])
+            assert report["source"] == source and "head" not in report and report["limited_coverage"]
+            assert report["hits"][0]["record_id"] == latest
+        selected_card = call_tool("show_research", reader, query=latest, source=source)
+        assert selected_card["structuredContent"]["record_id"] == latest
+        assert json.loads(selected_card["content"][0]["text"])["source"] == source
+        foreign_receipt = call_tool("lookup_research", reader, query=other_record, source=source)
+        assert json.loads(foreign_receipt["content"][0]["text"])["hits"] == []
+        assert call_tool("lookup_research", reader, source="live_archive", query=latest)["isError"]
+        renamed["repo"]["search_scope"] = "desk-research"
+        config.write_text(json.dumps({"nao": str(NAO), "projects": renamed}))
+        alternate_scope = call_tool("lookup_research", reader, query=latest, source=source)
+        alternate_report = json.loads(alternate_scope["content"][0]["text"])
+        assert not alternate_scope["isError"] and alternate_report["scope"] == "desk-research"
+        assert alternate_report["hits"] == []
+        del renamed["repo"]["search_scope"]
         assert archived["scope"] == "repo-research"
 
         invalid = {**renamed, "other-research": {**renamed["other-research"], "default_lab": "absent"}}

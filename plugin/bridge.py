@@ -15,14 +15,15 @@ from pathlib import Path
 from claim_review import assess, initial_readings, review, review_correction
 from evidence import ID, KINDS, SUPPORT_ROLES, TARGET_KINDS, reading_value, record_details
 from local_paths import CONFIG_DIR, STATE_DIR
-from study import check_route, event_context
+from study import check_route, event_context, parent_reference
 from routing import configured_labs, named_lab
 
 PROTOCOL_VERSION = json.loads(Path(__file__).with_name("protocol-release.json").read_text())["protocol_version"]
-CONFIRMED_RESEARCH_FILTER = (
-    "b.project=? AND b.lab=? AND e.record IS NOT NULL "
-    "AND (e.event GLOB 'research:*' OR json_extract(e.document,'$.fields.acquisition')='tool_structured_content')"
+RESEARCH_ENTRY = (
+    "({row}.record IS NOT NULL AND ({row}.event GLOB 'research:*' "
+    "OR json_extract({row}.document,'$.fields.acquisition')='tool_structured_content'))"
 )
+CONFIRMED_RESEARCH_FILTER = "b.project=? AND b.lab=? AND " + RESEARCH_ENTRY.format(row="e")
 CONFIRMED_RESEARCH = " FROM binding b JOIN entry e USING(session) WHERE " + CONFIRMED_RESEARCH_FILTER
 
 
@@ -168,11 +169,11 @@ class Bridge:
                         session TEXT, offset INTEGER, bytes BLOB NOT NULL, PRIMARY KEY(session,offset)
                     ) WITHOUT ROWID;
                     CREATE TABLE IF NOT EXISTS resumed_study (
-                        session TEXT, turn TEXT, question INTEGER NOT NULL, plan INTEGER, after_offset INTEGER NOT NULL,
+                        session TEXT, turn TEXT, question NOT NULL, plan INTEGER, after_offset INTEGER NOT NULL,
                         PRIMARY KEY(session,turn)
                     ) WITHOUT ROWID;
                     CREATE TABLE IF NOT EXISTS tool_start (
-                        session TEXT, turn TEXT, call_id TEXT, tool TEXT NOT NULL, question INTEGER, plan INTEGER,
+                        session TEXT, turn TEXT, call_id TEXT, tool TEXT NOT NULL, question, plan INTEGER,
                         PRIMARY KEY(session,turn,call_id)
                     ) WITHOUT ROWID;
                     CREATE TABLE IF NOT EXISTS pending_context (
@@ -530,7 +531,7 @@ class Bridge:
                 # Preserve retries of entries created before automatic context was part of the identity.
                 if old and not pending and json.loads(old["document"])["inputs"] == [*inputs, *edges]:
                     return old["offset"]
-                event = "research:" + digest([event, [(role, parent["offset"]) for role, parent in context]])
+                event = "research:" + digest([event, [(role, parent_reference(parent)) for role, parent in context]])
                 document["fields"]["event_key"] = event
                 old = db.execute("SELECT offset, document FROM entry WHERE session=? AND event=?",
                                  (session, event)).fetchone()

@@ -98,6 +98,12 @@ def main():
         value(env, "select_lab", binding_token=unselected, lab="B", remember=True)
         lookup = value(env, "inspect_research", binding_token=unselected, tool_call_id="late", view="record")
         assert lookup["fields"]["codex_turn"] == "two" and lookup["lab"] == "B"
+        question = value(env, "capture_research", binding_token=unselected, category="question",
+                         title="Study in B", summary="Compare B readings.", sources=[])["local_record"]
+        other_chat, _ = prompt(env, workspace, "other-chat", "resume")
+        value(env, "select_lab", binding_token=other_chat, lab="A")
+        assert "selected project and lab" in value(env, "resume_research", error=True,
+                                                 binding_token=other_chat, question=question)
         _, remembered = prompt(env, workspace, session, "five")
         assert "selected lab B" in remembered
         print("PASS: lab routing, late events, destination retention, and local retry.")

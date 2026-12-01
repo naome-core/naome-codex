@@ -3,12 +3,63 @@
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from integration import ENTRY, NAO, RELEASE, cli, initialize, instrument_cli, value
+from integration import ENTRY, NAO, RELEASE, cli, initialize, instrument_cli, prompt, value
+
+
+def journal_keywords():
+    with tempfile.TemporaryDirectory(prefix="naome-codex-journal-search-") as directory:
+        root = Path(directory).resolve()
+        lab, workspace, foreign_workspace = (root / name for name in ("lab", "workspace", "foreign"))
+        workspace.mkdir()
+        foreign_workspace.mkdir()
+        initialize(lab)
+        config = root / "config.json"
+        config.write_text(json.dumps({"nao": str(NAO), "projects": {
+            "study": {"workspace": str(workspace), "lab": str(lab)},
+            "foreign": {"workspace": str(foreign_workspace), "lab": str(lab)},
+        }}), encoding="utf-8")
+        env = dict(os.environ, NAOME_CODEX_CONFIG=str(config), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
+        token, _ = prompt(env, workspace, "journal-keywords", "first")
+        other, _ = prompt(env, foreign_workspace, "foreign-keywords", "first")
+
+        def capture(title, summary, binding=token):
+            return value(env, "capture_research", binding_token=binding, category="method",
+                         title=title, summary=summary, sources=[])["local_record"]
+
+        original = capture("Stra\u00dfe under investigation", "Thermal conditions and \u00d6l.")
+        isolated = capture("Independent control", "The study used a different fixture.")
+        foreign = capture("Stra\u00dfe from another project", "Thermal data.", binding=other)
+        # Older receipts may outnumber an indexing batch. A match after that batch is still visible.
+        with sqlite3.connect(env["NAOME_CODEX_STATE"]) as db:
+            session, offset, document = db.execute(
+                "SELECT session,offset,document FROM entry WHERE record=?", (isolated,),
+            ).fetchone()
+            db.executemany("INSERT INTO entry(session,offset,event,document,record) VALUES(?,?,?,?,?)",
+                           ((session, offset + i, f"research:background-{i}", document, f"1:0:{i:064x}")
+                            for i in range(1, 2100)))
+        last_batch = capture("Quartz confirmation", "A later receipt.")
+
+        def ids(query, binding=token):
+            report = value(env, "lookup_research", binding_token=binding, query=query)
+            assert report["source"] == "codex_archive_receipts" and report["limited_coverage"]
+            return [hit["record_id"] for hit in report["hits"]]
+
+        assert ids("quartz") == [last_batch]
+        assert ids("STRASSE") == [original]
+        assert ids("THERM") == [original]          # Phrase fragments retain their previous matches.
+        assert ids("o\u0308l") == [original]        # Short, canonically equivalent text uses the same ranking.
+        assert ids('\"...\"') == []                # Punctuation is quoted before reaching MATCH.
+        assert ids("STRASSE", other) == [foreign]
+        later = capture("Another Stra\u00dfe", "Recorded after the first search.")
+        assert ids("Stra\u00dfe") == [later, original]
+        assert ids(isolated) == [isolated]
+    print("PASS: confirmed journal search preserves Unicode, phrase fragments, project isolation, and new writes.")
 
 
 def main():
@@ -256,3 +307,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    journal_keywords()
