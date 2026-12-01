@@ -82,7 +82,8 @@ def check(root):
     for identifier, output, status in (("text", "done", "unknown"), ("error", {**response, "isError": True}, "failed"),
                                        ("bad-types", {"exit_code": False, "isError": 0}, "unknown")):
         hook("PreToolUse", "Bash", identifier)
-        hook("PostToolUse", "Bash", identifier, tool_response=output)
+        reported = hook("PostToolUse", "Bash", identifier, tool_response=output)
+        assert "NAOME observation 1:" in reported["hookSpecificOutput"]["additionalContext"]
         assert read(identifier)["execution_status"] == status and "measurement" not in read(identifier)
     hook("PreToolUse", meter, "delayed")
     assert tool("research_status")["unmatched_tool_starts"] == 1

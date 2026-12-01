@@ -244,6 +244,10 @@ def predecessor_tasks():
         assert profile not in json.dumps(graph)
         shown = call(env, "show_research", **args)
         assert not shown["isError"] and shown["structuredContent"] == graph
+        card_reply = json.loads(shown["content"][0]["text"])
+        assert card_reply == {"project": "study", "lab": "default", "record_id": question, "title": "When did the bridge open?",
+                              "view": "question", "source": "protocol_snapshot", "scope": "study", "head": pin,
+                              "limited_coverage": graph["limited_coverage"], "coverage_reasons": graph["coverage_reasons"]}
         assert shown["_meta"]["naome/question-content"] == {
             question: {"summary": question_summary}, result: {"summary": conclusion},
         }

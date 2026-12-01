@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 from integration import ENTRY, NAO, RELEASE, cli, initialize, instrument_cli, prompt, value
@@ -36,7 +37,7 @@ def journal_keywords():
         isolated = capture("Independent control", "The study used a different fixture.")
         foreign = capture("Stra\u00dfe from another project", "Thermal data.", binding=other)
         # Older receipts may outnumber an indexing batch. A match after that batch is still visible.
-        with sqlite3.connect(env["NAOME_CODEX_STATE"]) as db:
+        with closing(sqlite3.connect(env["NAOME_CODEX_STATE"])) as db, db:
             session, offset, document = db.execute(
                 "SELECT session,offset,document FROM entry WHERE record=?", (isolated,),
             ).fetchone()

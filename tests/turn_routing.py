@@ -105,7 +105,7 @@ def main():
         assert "selected project and lab" in value(env, "resume_research", error=True,
                                                  binding_token=other_chat, question=question)
         _, remembered = prompt(env, workspace, session, "five")
-        assert "selected lab B" in remembered
+        assert "Selected lab B" in remembered
         print("PASS: lab routing, late events, destination retention, and local retry.")
 
 

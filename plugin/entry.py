@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from acquisition import read_measurement_file
-from agent_view import recent_view, record_view, search_view, write_view
+from agent_view import question_card_view, recent_view, record_view, search_view, write_view
 from study import begin_tool, resume_study
 from archive_search import MAX_HITS, MODES, QUERY_LIMIT, RECEIPT_SOURCE, SearchSession, recheck_review, search_research
 from bridge import Bridge, DeliveryError, digest, encode
@@ -127,7 +127,8 @@ def show_record(bridge, binding, arguments, search):
                               include_question_content=view == "question")
     if view == "question":
         content = record.pop("card_content")
-        return {**tool_result(record, card=True), "_meta": {QUESTION_CONTENT_KEY: content}}
+        return {**tool_result(question_card_view(record)), "structuredContent": record,
+                "_meta": {QUESTION_CONTENT_KEY: content}}
     return record_card(record)
 
 
@@ -213,12 +214,14 @@ def do_tool(name, arguments, search):
         receipt = {"project": target["project_name"], "lab": target["lab_name"],
                    "source": RECEIPT_SOURCE, "records": bridge.recent_research(target, limit)}
         recheck_review(bridge, target, arguments, search)
+        body = recent_view(receipt) if compact else receipt
         if not display:
-            return tool_result(recent_view(receipt) if compact else receipt)
+            return tool_result(body)
         records, details = recent_card_data(receipt["records"])
-        reply = tool_result({**receipt, "records": records}, card=show or bool(records))
-        if agent_tool:
-            reply["content"] = tool_result(recent_view(receipt) if compact else receipt)["content"]
+        card = {**receipt, "records": records}
+        reply = tool_result(body if agent_tool else card)
+        if show or records:
+            reply["structuredContent"] = card
         if details:
             reply["_meta"] = {RECENT_DETAILS_KEY: details}
         return reply
@@ -343,15 +346,13 @@ def do_tool(name, arguments, search):
 
 def context_output(binding, progress, projects):
     lab = binding["lab_name"]
-    selection = (f"Naome selected lab {lab} for this turn. " if lab else "No lab is selected for recording. ")
-    selection += f"The workspace project is {binding['project_name']}. "
+    selection = f"Selected lab {lab}." if lab else "No lab is selected for recording."
     context = (
-        f"{selection}Enrolled projects and labs: {encode(projects)}. "
-        f"Use binding_token {binding['token']} only in Naome tools this turn. "
-        "For authorized R&D, follow naome-lab-research. Quietly capture question, method, measurements and "
-        "evidence-linked claims as work progresses. Honor workspace recording permissions. On denial, continue "
-        "without retrying the write. Routine work uses automatic hooks. Use lookup_research for analysis and "
-        "use show_research for requested cards."
+        f"Naome project {binding['project_name']}. {selection} Labs by project {encode(projects)}. "
+        f"Use binding_token {binding['token']} only in this turn's Naome tools. "
+        "For authorized R&D, follow naome-lab-research. Capture evidence quietly within recording permissions and "
+        "continue without retrying denied writes. Routine hooks record automatically. "
+        "Use lookup_research for analysis and show_research for requested cards."
     )
     if progress["chat_pending_local"]:
         context += (f" Selected lab pending: {progress['pending_local']}. "
@@ -406,28 +407,28 @@ def hook(payload):
         fields = {"codex_turn": turn, "tool_call_id": call_id, "tool_name": name,
                   "tool_input_sha256": digest(payload.get("tool_input")),
                   "tool_response_sha256": digest(response), "recorded_by": "Codex PostToolUse"}
-        reading = None
         if isinstance(response, dict):
             if type(response.get("exit_code")) is int:
                 fields["exit_code"] = response["exit_code"]
             if type(response.get("isError")) is bool:
                 fields["isError"] = response["isError"]
-            structured = response.get("structuredContent")
-            if isinstance(structured, dict) and execution_status(fields) != "failed":
-                try:
-                    reading = measurement(structured.get("measurement", structured))
-                except ValueError:
-                    pass  # Other tool schemas remain ordinary hash-only observations.
         fields["execution_status"] = execution_status(fields)
+        reading = None
+        structured = response.get("structuredContent") if isinstance(response, dict) else None
+        if isinstance(structured, dict) and fields["execution_status"] != "failed":
+            try:
+                reading = measurement(structured.get("measurement", structured))
+            except ValueError:
+                pass  # Other tool schemas remain ordinary hash-only observations.
         key = f"tool:{turn}:{call_id}"
         offset = bridge.enqueue(binding, key, "observation", "Observed Codex tool completion", fields,
                                 tool_reading=reading)
         local = bridge.archive(binding, offset)
         receipt = local["local_record"]
-        saved = local["document"]["fields"]
-        if receipt and fields["execution_status"] == "succeeded" and not any(
-            edge["role"] == "question" for edge in local["document"]["inputs"]
-        ):
+        document = local["document"]
+        saved = document["fields"]
+        if (receipt and fields["execution_status"] != "failed" and saved.get("context_basis") != "unobserved_start"
+                and not document["inputs"]):
             return {}
         context = f"NAOME {saved['category']} {receipt}." if receipt else f"NAOME event {key} is in the pending local queue."
         return {"hookSpecificOutput": {

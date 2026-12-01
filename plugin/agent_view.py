@@ -27,6 +27,13 @@ def search_view(report):
     return result
 
 
+def question_card_view(report):
+    result = select(report, "record_id", "view", "project", "lab", "source", "scope", "head",
+                    "limited_coverage", "coverage_reasons")
+    result["title"] = report["records"][0]["title"]
+    return result
+
+
 def record_view(record):
     fields = record["fields"]
     result = select(record, "record_id", "project", "lab", "source", "head", "scope", "title", "kind",

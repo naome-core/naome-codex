@@ -125,8 +125,9 @@ def main():
         ):
             context = hook("UserPromptSubmit", work, session, prompt=prompt)["hookSpecificOutput"]["additionalContext"]
             assert "follow naome-lab-research" in context and "authorized R&D" in context
-            assert "Honor workspace recording permissions" in context and "without retrying" in context
-            assert "Routine work uses automatic hooks" in context and "lookup_research" in context
+            assert "within recording permissions" in context and "without retrying denied writes" in context
+            assert "Routine hooks record automatically" in context and "lookup_research" in context
+            assert "show_research for requested cards" in context
             assert re.search(r"binding_token [A-Za-z0-9_-]+", context)
 
         uri = "ui://naome/research-card-v5.html"
@@ -336,7 +337,7 @@ def main():
         ):
             context = hook("UserPromptSubmit", work, "reader-session", turn_id=turn, prompt=prompt)[
                 "hookSpecificOutput"]["additionalContext"]
-            assert "The workspace project is repo." in context
+            assert "Naome project repo." in context
             assert '"other-research":["default"]' in context
             previous = reader
             reader = re.search(r"binding_token ([A-Za-z0-9_-]+)", context)[1]
@@ -430,7 +431,9 @@ def main():
         assert "NAOME observation 1:" in json.dumps(failed)
         unknown = hook("PostToolUse", linked, "reader-session", **{**event, "tool_use_id": "unknown",
                                                                     "tool_response": {}})
-        assert "NAOME observation 1:" in json.dumps(unknown)
+        assert unknown == {}
+        status = call_tool("inspect_research", hook_token, tool_call_id="unknown")
+        assert not status["isError"] and json.loads(status["content"][0]["text"])["execution_status"] == "unknown"
         assert hook("PostToolUse", nested, "reader-session", **{**event, "tool_use_id": "nested"}) == {}
         assert hook("PostToolUse", desk, "reader-session", **{**event, "tool_use_id": "other"}) == {}
 
