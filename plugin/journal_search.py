@@ -6,6 +6,10 @@ from unicodedata import normalize
 from bridge import CONFIRMED_RESEARCH_FILTER, RESEARCH_ENTRY
 
 REFRESH_LIMIT = 2048
+INDEX_UNAVAILABLE = (
+    "no such module: fts5", "no such tokenizer: trigram", "database is locked", "database is busy",
+    "attempt to write a readonly database", "database or disk is full",
+)
 
 
 def fold_text(text):
@@ -85,8 +89,7 @@ def indexed_rows(db, destination, select, match):
             (match, *destination, *destination),
         )
     except sqlite3.OperationalError as error:
-        if not any(detail in str(error) for detail in
-                   ("no such module: fts5", "no such tokenizer: trigram", "database is locked", "database is busy")):
+        if not any(detail in str(error) for detail in INDEX_UNAVAILABLE):
             raise
         db.rollback()
         return None
