@@ -11,8 +11,9 @@ RESEARCH_ENTRY = (
 )
 CONFIRMED_RESEARCH_FILTER = "b.project=? AND b.lab=? AND " + RESEARCH_ENTRY.format(row="e")
 CONFIRMED_RESEARCH = " FROM binding b JOIN entry e USING(session) WHERE " + CONFIRMED_RESEARCH_FILTER
+RESEARCH_RECEIPTS_INDEX_NAME = "entry_research_receipts"
 RESEARCH_RECEIPTS_INDEX = (
-    "CREATE INDEX IF NOT EXISTS entry_research_receipts ON entry(session,captured_at) WHERE "
+    f"CREATE INDEX IF NOT EXISTS {RESEARCH_RECEIPTS_INDEX_NAME} ON entry(session,captured_at) WHERE "
     + RESEARCH_ENTRY.format(row="entry")
 )
 OPTIONAL_INDEX_WRITE_ERRORS = (
@@ -180,7 +181,7 @@ def open_journal(path):
 
 
 def latest_confirmed_receipts(db, project, lab, limit):
-    index = " INDEXED BY entry_research_receipts"
+    index = f" INDEXED BY {RESEARCH_RECEIPTS_INDEX_NAME}"
 
     def select(using):
         return db.execute(
@@ -193,7 +194,7 @@ def latest_confirmed_receipts(db, project, lab, limit):
     try:
         return select(index)
     except sqlite3.OperationalError as error:
-        if str(error) != "no such index: entry_research_receipts":
+        if str(error) != f"no such index: {RESEARCH_RECEIPTS_INDEX_NAME}":
             raise
 
     # Existing journals can add this index without changing their format version.

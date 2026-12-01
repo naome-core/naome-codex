@@ -70,7 +70,7 @@ def journal_keywords():
 
         original = capture("Stra\u00dfe under investigation", "Thermal conditions and \u00d6l.")
         isolated = capture("Independent control", "The study used a different fixture.")
-        foreign = capture("Stra\u00dfe from another project", "Thermal data.", binding=other)
+        foreign = capture("Stra\u00dfe from another project", "Thermal data from \u00d6l.", binding=other)
         # Older receipts may outnumber an indexing batch. A match after that batch is still visible.
         with closing(sqlite3.connect(env["NAOME_CODEX_STATE"])) as db, db:
             session, offset, document = db.execute(
@@ -80,21 +80,36 @@ def journal_keywords():
                            ((session, offset + i, f"research:background-{i}", document, f"1:0:{i:064x}")
                             for i in range(1, 2100)))
         last_batch = capture("Quartz confirmation", "A later receipt.")
+        legacy = root / "legacy.sqlite"
+        with closing(sqlite3.connect(env["NAOME_CODEX_STATE"])) as source, closing(sqlite3.connect(legacy)) as dest:
+            source.backup(dest)
+            dest.execute("DROP INDEX entry_research_receipts")
 
         def ids(query, binding=token):
             report = value(env, "lookup_research", binding_token=binding, query=query)
             assert report["source"] == "codex_archive_receipts" and report["limited_coverage"]
             return [hit["record_id"] for hit in report["hits"]]
 
-        assert ids("quartz") == [last_batch]
+        old_report = value({**env, "NAOME_CODEX_STATE": str(legacy)}, "lookup_research", binding_token=token, query="quartz")
+        assert [hit["record_id"] for hit in old_report["hits"]] == ids("quartz") == [last_batch]
         assert ids("STRASSE") == [original]
         assert ids("THERM") == [original]          # Phrase fragments retain their previous matches.
         assert ids("o\u0308l") == [original]        # Short, canonically equivalent text uses the same ranking.
+        assert ids("\u00d6L", other) == [foreign]
         assert ids('\"...\"') == []                # Punctuation is quoted before reaching MATCH.
         assert ids("STRASSE", other) == [foreign]
         later = capture("Another Stra\u00dfe", "Recorded after the first search.")
         assert ids("Stra\u00dfe") == [later, original]
+        whole = capture("Ring sample", "A complete token.")
+        fragment = capture("Ringed sample", "A phrase fragment.")
+        assert ids("ring") == [whole, fragment]
         assert ids(isolated) == [isolated]
+        with closing(sqlite3.connect(env["NAOME_CODEX_STATE"])) as db, db:
+            db.execute("UPDATE entry SET document=json_set(document,'$.subject','Sapphire confirmation') WHERE record=?",
+                       (last_batch,))
+            db.execute("DELETE FROM entry WHERE record=?", (later,))
+        assert ids("sapphire") == [last_batch] and ids("quartz") == []
+        assert ids("Stra\u00dfe") == [original]
     print("PASS: confirmed journal search preserves Unicode, phrase fragments, project isolation, and new writes.")
 
 

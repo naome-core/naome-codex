@@ -205,14 +205,22 @@ def matches_scope(hit, scope):
 
 
 def ranked_receipts(rows, phrase, terms):
+    term = next(iter(terms)) if len(terms) == 1 else None
+    whole_word = re.compile(rf"\b{re.escape(term)}\b").search if term is not None else None
     for row in rows:
         title, summary = fold_text(row["subject"]), fold_text(row["summary"] or "")
-        title_terms = terms.intersection(WORD.findall(title))
-        summary_terms = terms.intersection(WORD.findall(summary))
         phrase_match = 2 if phrase in title else int(phrase in summary)
-        matched_terms = len(title_terms | summary_terms)
+        if whole_word is not None:
+            title_count = int(term in title and whole_word(title) is not None)
+            matched_terms = title_count or int(term in summary and whole_word(summary) is not None)
+        elif terms:
+            title_terms = terms.intersection(WORD.findall(title))
+            summary_terms = terms.intersection(WORD.findall(summary))
+            title_count, matched_terms = len(title_terms), len(title_terms | summary_terms)
+        else:
+            title_count = matched_terms = 0
         if matched_terms or phrase_match:
-            rank = (matched_terms, phrase_match, len(title_terms), row["captured_at"], row["receipt_order"])
+            rank = (matched_terms, phrase_match, title_count, row["captured_at"], row["receipt_order"])
             yield rank, row
 
 

@@ -3,7 +3,7 @@
 import sqlite3
 from unicodedata import normalize
 
-from journal import CONFIRMED_RESEARCH_FILTER, OPTIONAL_INDEX_WRITE_ERRORS, RESEARCH_ENTRY
+from journal import CONFIRMED_RESEARCH_FILTER, OPTIONAL_INDEX_WRITE_ERRORS, RESEARCH_ENTRY, RESEARCH_RECEIPTS_INDEX_NAME
 
 REFRESH_LIMIT = 2048
 INDEX_UNAVAILABLE = ("no such module: fts5", "no such tokenizer: trigram", *OPTIONAL_INDEX_WRITE_ERRORS)
@@ -41,8 +41,13 @@ def initialize_index(db):
                         INSERT INTO journal_receipt_index(session,offset) VALUES ({row}.session,{row}.offset)
                         ON CONFLICT(session,offset) DO UPDATE SET dirty=1;
                     END""")
-    db.execute("INSERT OR IGNORE INTO journal_receipt_index(session,offset) SELECT e.session,e.offset FROM entry e "
-               "WHERE " + RESEARCH_ENTRY.format(row="e"))
+    has_receipt_index = db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                                   (RESEARCH_RECEIPTS_INDEX_NAME,)).fetchone()
+    # Older journals can seed the text index even if they have not used the recent-receipts view.
+    index = f" INDEXED BY {RESEARCH_RECEIPTS_INDEX_NAME}" if has_receipt_index else ""
+    db.execute("INSERT OR IGNORE INTO journal_receipt_index(session,offset) "
+               f"SELECT e.session,e.offset FROM entry e{index} WHERE "
+               + RESEARCH_ENTRY.format(row="e"))
 
 
 INDEX_EXISTS = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='journal_receipt_search'"
