@@ -100,6 +100,7 @@ def main():
             original = gzip.decompress((FIXTURES / f"legacy-{name}.sqlite.gz").read_bytes())
             assert (root / name / "archive.sqlite").read_bytes() == original
         with closing(sqlite3.connect(journal)) as db, db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] > 0
             pending = db.execute("SELECT b.lab,e.job FROM entry e JOIN binding b USING(session) WHERE e.record IS NULL")
             assert pending.fetchall() == [(str(root / "beta"), fixtures["beta"]["job"])]
         print("PASS: legacy archive bytes, receipts and pending destinations survive the switch to a new archive.")

@@ -4,10 +4,27 @@ import json
 import os
 import sqlite3
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
 from integration import NAO, call, cli, initialize, invoke, prompt, value
+
+
+def concurrent_initialization(root):
+    work, lab, config, journal = (root / name for name in ("work", "lab", "config.json", "journal.sqlite"))
+    work.mkdir()
+    initialize(lab)
+    config.write_text(json.dumps({"nao": str(NAO), "projects": {"study": {"workspace": str(work), "lab": str(lab)}}}))
+    env = dict(os.environ, NAOME_CODEX_CONFIG=str(config), NAOME_CODEX_STATE=str(journal))
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        tokens = list(executor.map(lambda index: prompt(env, work, f"first-{index}", "initial")[0], range(6)))
+    assert len(set(tokens)) == 6
+    for token in tokens:
+        assert value(env, "research_status", binding_token=token)["chat_pending_local"] == 0
+    with closing(sqlite3.connect(journal)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] > 0
+        assert db.execute("SELECT count(*) FROM conversation").fetchone()[0] == len(tokens)
 
 
 def run(root, disconnected):
@@ -113,4 +130,6 @@ if __name__ == "__main__":
             run(Path(directory).resolve(), disconnected)
     with tempfile.TemporaryDirectory() as directory:
         dependent_coverage(Path(directory).resolve())
-    print("PASS: durable offline links, late hook replay and scoped dependent coverage.")
+    with tempfile.TemporaryDirectory() as directory:
+        concurrent_initialization(Path(directory).resolve())
+    print("PASS: durable offline links, scoped dependency coverage and concurrent journal initialization.")

@@ -3,7 +3,7 @@
 import sqlite3
 from unicodedata import normalize
 
-from bridge import CONFIRMED_RESEARCH_FILTER, RESEARCH_ENTRY
+from journal import CONFIRMED_RESEARCH_FILTER, RESEARCH_ENTRY
 
 REFRESH_LIMIT = 2048
 INDEX_UNAVAILABLE = (

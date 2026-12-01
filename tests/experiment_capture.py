@@ -4,10 +4,12 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
-from integration import NAO, call, cli, initialize, invoke, prompt, value
+from integration import ENTRY, NAO, call, cli, initialize, invoke, prompt, value
 
 
 def check(root):
@@ -189,9 +191,52 @@ def worktree_file(root):
     assert measured["measurement"]["value"] == 42
 
 
+def interleaved_delivery(root):
+    with patch.object(sys, "path", [str(ENTRY.parent), *sys.path]):
+        from archive_search import SearchSession
+        from bridge import Bridge
+        from entry import dispatch
+
+    lab, work, cfg = (root / name for name in ("lab", "work", "config.json"))
+    initialize(lab)
+    work.mkdir()
+    (work / "probe.json").write_text('{"quantity":"displacement","value":-42,"unit":"mm"}')
+    cfg.write_text(json.dumps({"nao": str(NAO), "projects": {"study": {"workspace": str(work), "lab": str(lab)}}}))
+    env = dict(os.environ, NAOME_CODEX_CONFIG=str(cfg), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
+    token, _ = prompt(env, work, "interleaved", "write")
+    args = {"binding_token": token, "category": "measurement", "measurement_file": "probe.json",
+            "sources": [], "display": True}
+    request = {"method": "tools/call", "params": {"name": "capture_research", "arguments": args}}
+    archive = Bridge.archive
+
+    def confirm_after_read(bridge, binding, offset):
+        queued = archive(bridge, binding, offset, budget=0)
+        assert queued["local_record"] is None
+        confirmed = archive(Bridge(), binding, offset)
+        assert confirmed["local_record"]
+        return queued
+
+    with patch.dict(os.environ, env), patch.object(Bridge, "archive", confirm_after_read), SearchSession() as session:
+        reply = dispatch(request, session)
+    assert not reply["isError"] and "structuredContent" not in reply
+    status = json.loads(reply["content"][0]["text"])
+    assert status["local_record"] is None and status["pending_local"] == 1
+    retried = call(env, "capture_research", **args)
+    identifier = retried["structuredContent"]["record_id"]
+    record = value(env, "inspect_research", binding_token=token, record_id=identifier, view="record")
+    payload = {"role": "payload", "target": record["fields"]["artifact"]["descriptor"]}
+    assert payload in retried["_meta"]["naome/research-block"]["inputs"]
+    progress = json.loads(retried["content"][0]["text"])
+    assert progress == {"local_record": identifier, "pending_local": 0}
+    assert [row["record_id"] for row in value(env, "lookup_research", binding_token=token, limit=10)["records"]] == [
+        identifier,
+    ]
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         check(root)
         worktree_file(root / "worktree-case")
-    print("PASS: invocation and resumption context, structured acquisition, file recovery, status and recorder filtering.")
+        interleaved_delivery(root / "interleaved-case")
+    print("PASS: invocation context, structured acquisition, file recovery and coherent interleaved receipts.")

@@ -247,7 +247,7 @@ def assess(bridge, binding, claim, *, replay_existing=False):
         document = document_at(db, binding, claim)
         if not document or document["kind"] != "claim":
             raise ValueError("A confirmed claim in the selected lab is required.")
-        snapshot = bridge.review_snapshot(binding)
+        snapshot = bridge.pinned_evidence(binding)
         result = review(db, binding, claim, document, snapshot)
         if "difference_above" not in document["fields"].get("assertion", {}) or "reading" not in result:
             return result
@@ -312,7 +312,7 @@ def correction_candidates(db, binding, identifier, snapshot):
 
 
 def live_impact(bridge, binding, identifier):
-    snapshot = bridge.review_snapshot(binding)
+    snapshot = bridge.pinned_evidence(binding)
     if snapshot:
         snapshot.load_notices()
     with bridge.open() as db:
@@ -331,7 +331,7 @@ def live_impact(bridge, binding, identifier):
 
 def review_correction(bridge, binding, notice, deadline=None):
     session = binding["session"]
-    snapshot = bridge.review_snapshot(binding)
+    snapshot = bridge.pinned_evidence(binding)
     if snapshot:
         snapshot.load_notices()
     with bridge.open() as db:

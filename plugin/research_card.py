@@ -3,7 +3,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from bridge import ID
+from evidence import ID
 
 URI = "ui://naome/research-card-v5.html"
 LEGACY_URIS = (

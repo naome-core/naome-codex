@@ -4,11 +4,11 @@ import json
 import re
 import time
 
-from archive_search import (RECEIPT_SOURCE, TIMEOUT, approved_snapshot, configured_snapshot, matches_scope,
-                            recheck_read, recheck_review, search_runtime)
-from bridge import CONFIRMED_RESEARCH, CONFIRMED_RESEARCH_FILTER, DeliveryError
+from archive_search import RECEIPT_SOURCE, TIMEOUT, matches_scope, recheck_evidence, recheck_read, search_runtime
 from claim_review import live_impact, review
 from evidence import ID, reading_value, record_details
+from journal import CONFIRMED_RESEARCH, CONFIRMED_RESEARCH_FILTER
+from protocol_cli import DeliveryError
 from research_card import measurement_display, research_text, summary_preview
 
 LIMIT = 64
@@ -53,7 +53,7 @@ def receipt_view(bridge, target, identifier, *, journal_only=False, include_depe
         document = json.loads(row["document"])
         status = {}
         if document["kind"] == "claim":
-            snapshot = None if journal_only else bridge.review_snapshot(target)
+            snapshot = None if journal_only else bridge.pinned_evidence(target)
             status["review"] = review(db, target, identifier, document, snapshot)
     return {"source": RECEIPT_SOURCE, "kind": document["kind"], "title": document["subject"],
             "fields": document["fields"], **status, **record_details(document), **related,
@@ -74,11 +74,11 @@ def snapshot_record(pinned, identifier):
 
 def exact_search_record(bridge, target, arguments, session, report):
     identifier = report["hits"][0]["record_id"]
-    snapshot = configured_snapshot(bridge, target)
+    snapshot = bridge.configured_snapshot(target)
     if report.get("source") == RECEIPT_SOURCE:
         data = receipt_view(bridge, target, identifier, journal_only=True, include_dependents=False)
     else:
-        data = snapshot_record(bridge.review_snapshot(target), identifier)
+        data = snapshot_record(bridge.pinned_evidence(target), identifier)
     if data is None:
         raise DeliveryError("The record could no longer be read in the selected search source.")
     selected = recheck_read(target, arguments, session, snapshot)
@@ -230,13 +230,13 @@ def inspect_research(bridge, binding, arguments, session, *, include_question_co
         receipt = (receipt_view(bridge, target, root, include_dependents=include_dependents) if view == "record" else
                    {"source": RECEIPT_SOURCE, **live_impact(bridge, target, root)})
         if receipt is None:
-            receipt = snapshot_record(bridge.review_snapshot(target), root)
+            receipt = snapshot_record(bridge.pinned_evidence(target), root)
             if receipt is None:
                 raise ValueError("No confirmed receipt or readable record in the approved snapshot and scope.")
-        recheck_review(bridge, target, arguments, session)
+        recheck_evidence(bridge, target, arguments, session)
         return {**result, **receipt}
 
-    snapshot = configured_snapshot(bridge, target) if view == "question" else approved_snapshot(bridge, target)
+    snapshot = bridge.configured_snapshot(target, required=view != "question")
     head, scope, executable = snapshot
     if head is None:
         data = journal_question(bridge, target, root, scope, include_question_content)
@@ -258,7 +258,7 @@ def inspect_research(bridge, binding, arguments, session, *, include_question_co
         native = bridge.call(target["lab"], "question", root, "--head", head, "--budget", "512",
                              executable=executable, timeout=8)
         data = question_view(native, root, head, scope)
-        pinned = bridge.review_snapshot(target)
+        pinned = bridge.pinned_evidence(target)
         with bridge.open() as db:
             for row in data["records"]:
                 if row["kind"] != "claim":

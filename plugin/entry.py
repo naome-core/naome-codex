@@ -12,11 +12,12 @@ from pathlib import Path
 from acquisition import read_measurement_file
 from agent_view import question_card_view, recent_view, record_view, search_view, write_view
 from study import begin_tool, resume_study
-from archive_search import MAX_HITS, MODES, QUERY_LIMIT, RECEIPT_SOURCE, SearchSession, recheck_review, search_research
-from bridge import Bridge, DeliveryError, digest, encode
+from archive_search import MAX_HITS, MODES, QUERY_LIMIT, RECEIPT_SOURCE, SearchSession, recheck_evidence, search_research
+from bridge import Bridge, digest, encode
 from claim_review import assess, validate_replacement
 from evidence import execution_status, measurement, checked_statement, reading_value, COVERAGE_SCHEMA, ID, KINDS, RESEARCH_FIELDS, record_details, research_fields, research_inputs
 from project import PROJECT, create_project
+from protocol_cli import DeliveryError
 from research_view import exact_search_record, inspect_research
 from research_card import (
     QUESTION_CONTENT_KEY, RECENT_DETAILS_KEY, RESOURCE, TOOL_META, ResourceNotFound, card_data, read_resource,
@@ -191,7 +192,7 @@ def do_tool(name, arguments, search):
         if set(arguments) != {"binding_token", "record_id"} or not isinstance(identifier, str) or not ID.fullmatch(identifier):
             raise ValueError("A confirmed claim ID is required.")
         result = assess(bridge, binding, identifier, replay_existing=True)
-        recheck_review(bridge, binding, arguments, search)
+        recheck_evidence(bridge, binding, arguments, search)
         return tool_result(result)
     if name == "select_lab":
         remember = arguments.get("remember", False)
@@ -203,7 +204,7 @@ def do_tool(name, arguments, search):
         return tool_result({"project": selected["project_name"], "lab": selected["lab_name"]})
     destination = {"project": binding["project_name"], "lab": binding["lab_name"]}
     if name == "research_status":
-        return tool_result({**destination, **bridge.status(binding, include_chat=True)})
+        return tool_result({**destination, **bridge.status(binding)})
     if name == "list_recent_research":
         limit = arguments.get("limit", 1)
         if not (arguments.keys() <= {"binding_token", "limit", "source", *READ_TARGET}
@@ -213,7 +214,7 @@ def do_tool(name, arguments, search):
         target = bridge.read_destination(binding, arguments)
         receipt = {"project": target["project_name"], "lab": target["lab_name"],
                    "source": RECEIPT_SOURCE, "records": bridge.recent_research(target, limit)}
-        recheck_review(bridge, target, arguments, search)
+        recheck_evidence(bridge, target, arguments, search)
         body = recent_view(receipt) if compact else receipt
         if not display:
             return tool_result(body)
@@ -326,10 +327,12 @@ def do_tool(name, arguments, search):
     event = "research:" + digest(identity)
     cites_measurement = any(doc["fields"].get("category") == "measurement" for doc in documents.values())
     replay_only = category == "claim" and (bool(readings) or cites_measurement) and assertion is None
+    if bridge.pinned_by_destination:
+        recheck_evidence(bridge, binding, arguments, search)
     offset = bridge.enqueue(binding, event, category, title, {**fields, **scientific}, inputs, replay_only=replay_only, payload=payload)
     local = bridge.archive(binding, offset)
-    receipt = {"offset": offset, **destination, **bridge.status(binding, offset),
-               **{key: value for key, value in local.items() if key == "local_retry"}}
+    document = local.pop("document")
+    receipt = {"offset": offset, **destination, **local}
     if receipt["local_record"] and category in {"claim", "correction"}:
         try:
             receipt.update(bridge.finish_review(binding, receipt["local_record"], category))
@@ -337,10 +340,10 @@ def do_tool(name, arguments, search):
             receipt["review_pending"] = True
     reply = tool_result(write_view(receipt) if compact else receipt)
     if display and receipt["local_record"]:
-        details = record_details(local["document"])
+        details = record_details(document)
         if "review" in receipt:
             details["review"] = receipt["review"]
-        reply.update(card_data(receipt, category, title, fields, details))
+        reply.update(card_data(receipt, document["fields"]["category"], document["subject"], document["fields"], details))
     return reply
 
 

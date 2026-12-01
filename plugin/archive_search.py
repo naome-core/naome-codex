@@ -12,9 +12,11 @@ from operator import itemgetter
 from pathlib import Path
 from threading import Thread
 
-from bridge import (Bridge, CONFIRMED_RESEARCH, DeliveryError, ID, UnsupportedArchiveLayout,
-                    archive_command, encode, unsupported_archive, wrong_cli)
+from bridge import Bridge, encode
+from evidence import ID
+from journal import CONFIRMED_RESEARCH
 from journal_search import candidate_query, fold_text, indexed_rows
+from protocol_cli import DeliveryError, UnsupportedArchiveLayout, archive_command, unsupported_archive, wrong_cli
 from research_card import summary_preview
 
 MODES = ("auto", "lexical", "semantic", "hybrid")
@@ -186,28 +188,6 @@ class SearchSession:
             raise DeliveryError("The local NAOME search session did not return a valid result.") from error
 
 
-def configured_snapshot(bridge, binding):
-    lab = bridge.configured_lab(binding)
-    if lab is None:
-        raise DeliveryError("The selected lab is no longer configured.")
-    head = lab["search_head"]
-    if head is not None and (not isinstance(head, str) or not ID.fullmatch(head)):
-        raise DeliveryError("The selected lab's search_head must be an approved snapshot ID.")
-    scope = lab["search_scope"]
-    if scope is None:
-        scope = binding["project"]
-    elif not isinstance(scope, str) or not scope.strip() or "\0" in scope:
-        raise ValueError("The selected lab's search_scope must be a nonempty Protocol scope string.")
-    return head, scope, lab["nao"] or bridge.nao
-
-
-def approved_snapshot(bridge, binding):
-    snapshot = configured_snapshot(bridge, binding)
-    if snapshot[0] is None:
-        raise DeliveryError("The selected lab has no approved search snapshot. Configure its search_head.")
-    return snapshot
-
-
 def search_runtime(bridge):
     runtime = bridge.config.get("search", {})
     if not isinstance(runtime, dict):
@@ -267,7 +247,7 @@ def search_research(bridge, binding, arguments, session, *, for_card=False, incl
             and ("source" not in arguments or source == RECEIPT_SOURCE)
             and mode in MODES and type(limit) is int and 1 <= limit <= MAX_HITS):
         raise ValueError("Invalid research search arguments.")
-    snapshot = configured_snapshot(bridge, binding)
+    snapshot = bridge.configured_snapshot(binding)
     head, scope, executable = snapshot
     bridge.require_lab(binding["lab"])
     query = query.strip()
@@ -350,11 +330,11 @@ def search_research(bridge, binding, arguments, session, *, for_card=False, incl
 JOURNAL_ONLY = object()
 
 
-def recheck_review(bridge, binding, arguments, session):
+def recheck_evidence(bridge, binding, arguments, session):
     key = (binding["project"], binding["lab"])
-    if key not in bridge.review_snapshots:
+    if key not in bridge.pinned_by_destination:
         return recheck_read(binding, arguments, session)
-    pinned = bridge.review_snapshots[key]
+    pinned = bridge.pinned_by_destination[key]
     expected = (pinned.head, pinned.scope, pinned.executable) if pinned else JOURNAL_ONLY
     return recheck_read(binding, arguments, session, expected)
 
@@ -372,7 +352,7 @@ def recheck_read(binding, arguments, session, snapshot=None):
     if snapshot is None or (snapshot is JOURNAL_ONLY and current.configured_lab(selected)["search_head"] is None):
         return selected
     try:
-        current_snapshot = configured_snapshot(current, selected)
+        current_snapshot = current.configured_snapshot(selected)
     except (DeliveryError, ValueError):
         current_snapshot = None
     if current_snapshot != snapshot:

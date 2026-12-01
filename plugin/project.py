@@ -9,7 +9,8 @@ import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 
-from bridge import Bridge, DeliveryError, archive_file, git_common_dir
+from bridge import Bridge, git_common_dir
+from protocol_cli import DeliveryError, archive_file
 from local_paths import DATA_DIR
 
 PROJECT = r"[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?"

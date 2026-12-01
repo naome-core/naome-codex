@@ -13,6 +13,65 @@ def link(role, target, **kwargs):
     return {"role": role, "target": target, **kwargs}
 
 
+def pinned_input_scope():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        lab, work, cfg, source = (root / name for name in ("lab", "work", "config.json", "source.json"))
+        work.mkdir()
+        initialize(lab)
+
+        def put(scope):
+            source.write_text(json.dumps({"scope": scope, "kind": "occurrence", "subject": "Independent reading",
+                                          "fields": {"summary": "The original instrument reading."}, "inputs": []}))
+            return cli(lab, "put", source)
+
+        local, peer = put("study"), put("peer")
+        project = {"workspace": str(work), "lab": str(lab), "search_head": cli(lab, "snapshot", "Both scopes")}
+        settings = {"nao": str(NAO), "projects": {"study": project}}
+        env = dict(os.environ, NAOME_CODEX_CONFIG=str(cfg), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
+
+        def configure():
+            cfg.write_text(json.dumps(settings))
+
+        configure()
+        token, _ = prompt(env, work, "scope", "write")
+
+        def inspect(record):
+            return call(env, "inspect_research", binding_token=token, record_id=record, view="record")
+
+        def cite(record, title):
+            return call(env, "capture_research", binding_token=token, category="observation", title=title,
+                        summary="Checked the source observation.", sources=[], inputs=[link("evidence", record)])
+
+        assert not inspect(local)["isError"] and not cite(local, "Default scope")["isError"]
+        assert inspect(peer)["isError"] and cite(peer, "Wrong scope")["isError"]
+        project["search_scope"] = ""
+        configure()
+        for reply in (inspect(local), cite(local, "Invalid scope")):
+            assert reply["isError"] and "search_scope" in reply["content"][0]["text"]
+        project["search_scope"] = "peer"
+        configure()
+        assert inspect(local)["isError"] and cite(local, "Excluded by explicit scope")["isError"]
+        assert inspect(peer)["isError"] is False
+        accepted = cite(peer, "Explicit scope")
+        assert not accepted["isError"] and json.loads(accepted["content"][0]["text"])["local_record"]
+
+        # Revoke the scope after the tool selected it and before it reads the document.
+        wrapper = instrument_cli(root / "revoke.py", "import json, sys\nfrom pathlib import Path\n"
+            "if sys.argv[3:4] == ['show']:\n"
+            f"    config = Path({str(cfg)!r})\n"
+            "    settings = json.loads(config.read_text())\n"
+            "    settings['projects']['study']['search_scope'] = 'study'\n"
+            "    config.write_text(json.dumps(settings))\n")
+        settings["nao"] = str(wrapper)
+        configure()
+        revoked = cite(peer, "Scope revoked during read")
+        assert revoked["isError"] and "changed while the query was running" in revoked["content"][0]["text"]
+        recent = value(env, "lookup_research", binding_token=token, limit=10)
+        assert [row["title"] for row in recent["records"]] == ["Explicit scope", "Default scope"]
+    print("PASS: typed inputs and reads share snapshot validation and reject revoked scope.")
+
+
 def span(start, end):
     return {"profile": "instrument-time", "selector": {
         "start": start, "end": end, "time_basis": "sample-clock", "mode": "axial",
@@ -274,3 +333,4 @@ def predecessor_tasks():
 if __name__ == "__main__":
     main()
     predecessor_tasks()
+    pinned_input_scope()
