@@ -18,7 +18,8 @@ def context_output(binding, progress, projects):
     context = (
         f"Naome project {binding['project_name']}. {selection} Labs by project {encode(projects)}. "
         f"Use binding_token {binding['token']} only in this turn's Naome tools. "
-        "For authorized R&D, follow naome-lab-research. Capture evidence quietly within recording permissions and "
+        "For authorized R&D, follow naome-lab-research. Capture evidence quietly in the selected local archive "
+        "within recording permissions and "
         "continue without retrying denied writes. Routine hooks record automatically. "
         "Use lookup_research for analysis and show_research for requested cards."
     )

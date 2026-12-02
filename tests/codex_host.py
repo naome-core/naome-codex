@@ -57,7 +57,12 @@ def verify(codex, work):
             assert server["pluginId"] == PLUGIN and server["serverInfo"]["version"] == version, server
             tools = server["tools"]
             assert {"create_project", "lookup_research", "capture_research", "show_research"} <= set(tools), server
-            capture = tools["capture_research"]["inputSchema"]["properties"]
+            capture_tool = tools["capture_research"]
+            assert "local NAOME Protocol archive" in capture_tool["description"]
+            assert capture_tool["annotations"] == {
+                "readOnlyHint": False, "openWorldHint": False, "title": "Capture Local Research", "destructiveHint": False,
+            }
+            capture = capture_tool["inputSchema"]["properties"]
             artifact = capture["artifact_file"]
             assert set(artifact["required"]) == {"file", "media_type"}
             assert set(capture["contrast"]["required"]) == {"outcomes", "predictions"}

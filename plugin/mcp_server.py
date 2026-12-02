@@ -50,7 +50,7 @@ RECORD_FIELDS = {
     **TOKENS, **RESEARCH_FIELDS, "display": {"type": "boolean", "default": False},
     "category": {"type": "string", "enum": list(KINDS)},
     "title": {"type": "string", "maxLength": 180},
-    "summary": {"type": "string", "maxLength": 6000},
+    "summary": {"type": "string", "maxLength": 6000, "description": "Research summary to save in the selected local archive."},
     "sources": {"type": "array", "items": {"type": "string", "maxLength": 500}, "maxItems": 12,
                 "description": "Evidence URLs, file revisions or observed events."},
 }
@@ -105,8 +105,10 @@ TOOLS = [
                             "uniqueItems": True, "description": "With include_workflow, combine comparable results before ranking follow-up plans."},
           "view": {"enum": ["summary", "record", "question", "impact", "live_impact"], "default": "summary"}},
          ["binding_token"], annotations=READ_ONLY),
-    tool("capture_research", "Record research quietly. Link structured method designs and result evaluations to their evidence.",
-         RECORD_FIELDS, RECORD_REQUIRED, annotations=RECORD_ANNOTATIONS),
+    tool("capture_research", "Append research to the local NAOME Protocol archive for the lab bound to this turn. "
+         "The archive and delivery queue are on the Codex host. Link structured designs and evaluations to their evidence.",
+         RECORD_FIELDS, RECORD_REQUIRED,
+         annotations={**RECORD_ANNOTATIONS, "title": "Capture Local Research", "destructiveHint": False}),
     tool("assess_research", "Recheck a confirmed claim and replay a native receipt for supported measurement profiles.",
          {**TOKENS, "record_id": {"type": "string"}}, ["binding_token", "record_id"], annotations=RECORD_ANNOTATIONS),
     tool("retry_research_delivery", "Retry this chat's pending local archive writes.",

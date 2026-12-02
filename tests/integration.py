@@ -126,6 +126,7 @@ def main():
             context = hook("UserPromptSubmit", work, session, prompt=prompt)["hookSpecificOutput"]["additionalContext"]
             assert "follow naome-lab-research" in context and "authorized R&D" in context
             assert "within recording permissions" in context and "without retrying denied writes" in context
+            assert "selected local archive" in context
             assert "Routine hooks record automatically" in context and "lookup_research" in context
             assert "show_research for requested cards" in context
             assert re.search(r"binding_token [A-Za-z0-9_-]+", context)
