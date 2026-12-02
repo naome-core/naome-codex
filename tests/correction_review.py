@@ -6,7 +6,7 @@ import tempfile
 from pathlib import Path
 
 from integration import NAO, cli, initialize, prompt, value
-from research_graph import link
+from research_graph import NETWORK, link
 
 
 class Study:
@@ -153,6 +153,95 @@ def external_intermediate(root):
     assert impact["affected_claims"] == [claim] and not impact["limited_coverage"]
 
 
+def evaluated_findings(root):
+    study = Study(root)
+    question_id = study.note("question", "Does the local register record the archive opening?")
+    question = link("question", question_id)
+    old = study.note("observation", "Original transcription", sources=["Local register, opening notices"])
+    new = study.note("observation", "Verified transcription", sources=["Local register, revised opening notices"])
+    proof = study.note("observation", "Independent transcription", sources=["Photograph of the original register"])
+    plan = study.note("method", "Compare the wording of the original entries", inputs=[question])
+    evaluation = {"outcome": "descriptive", "basis": "The passage uses the wording of a public announcement.",
+                  "limits": "The entry alone cannot establish that the opening took place."}
+
+    def result(title, evidence, *, method=plan, previous=None):
+        inputs = [question, link("plan", method), evidence]
+        if previous:
+            inputs.append(link("previous-version", previous))
+        return study.note("result", title, inputs=inputs, evaluation=evaluation)
+
+    affected = result("Finding based on the first rows", link("source-input", old, coverage=extent(0, 3)))
+    disjoint = result("Finding based on later rows", link("source-input", old, coverage=extent(3, 5)))
+    unknown = result("Finding with no recorded row bounds", link("evidence", old))
+    downstream = result("Synthesis using the first finding", link("evidence", affected))
+    successor = result("Finding reassessed using the revised reading", link("evidence", new), previous=affected)
+    other_plan = study.note("method", "Interpret the margin notes as contemporaneous", inputs=[question])
+    method_consumer = result("Finding based on when the margin notes were written", link("evidence", new), method=other_plan)
+
+    def rows():
+        graph = study.call("inspect_research", record_id=question_id, view="question", include_workflow=True)
+        return {row["record_id"]: row for row in graph["records"]}, graph
+
+    def check(correction, plan_notice=None):
+        by_id, _ = rows()
+        for item in (affected, downstream, unknown):
+            assert by_id[item]["evaluation"] == evaluation
+            assert by_id[item]["evidence_review"] == {
+                "state": "needs_review", "notices": [correction], "limited_coverage": False,
+            }, by_id[item]
+        for item in (disjoint, successor):
+            assert "evidence_review" not in by_id[item], by_id[item]
+        assert by_id[affected]["revised_by"] == [successor]
+        if plan_notice:
+            assert by_id[method_consumer]["evidence_review"]["notices"] == [plan_notice]
+        else:
+            assert "evidence_review" not in by_id[method_consumer]
+
+    assert all("evidence_review" not in row for row in rows()[0].values())
+    before = cli(study.lab, "snapshot", "Before correcting the transcription")
+    corrected = study.note("correction", "The first two rows were miscopied", coverage=extent(0, 2),
+                           inputs=[link("source-version", old), link("evidence", proof)])
+    method_notice = study.note("correction", "The method treats a later hand as contemporaneous",
+                               inputs=[link("target", other_plan)])
+    by_id, journal = rows()
+    assert all("evidence_review" not in row for row in by_id.values())
+    assert by_id[affected]["evaluation"] == evaluation
+    assert journal["study_analysis"]["open"] == [{"code": "study_snapshot_required"}]
+
+    study.configure(before)
+    assert all("evidence_review" not in row for row in rows()[0].values())
+
+    head = cli(study.lab, "snapshot", "After correcting the transcription and the dating method")
+    study.configure(head)
+    if not NETWORK:
+        settings = json.loads(study.config.read_text())
+        study.config.write_text(json.dumps({**settings, "network": {"command": str(root / "absent-network")}}))
+        by_id, offline = rows()
+        assert by_id[affected]["evaluation"] == evaluation
+        assert all("evidence_review" not in row for row in by_id.values())
+        assert "workflow_analysis_unavailable" in offline["coverage_reasons"]
+        return
+    check(corrected, method_notice)
+
+    document = root / "external.json"
+
+    def native(kind, title, scope, fields, inputs=()):
+        document.write_text(json.dumps({"kind": kind, "subject": title, "scope": scope, "fields": fields,
+                                        "inputs": inputs}), encoding="utf-8")
+        return cli(study.lab, "put", document)
+
+    peer_notice = native("notice", "Independent evidence of a later annotation", "study",
+                         {"reason": "The handwriting matches an entry dated a generation later."}, [link("target", other_plan)])
+    hidden = native("occurrence", "External evidence outside the selected scope", "other-study", {})
+    partial_result = native("derivation", "Finding with unavailable evidence", "study", {"evaluation": evaluation},
+                            [question, link("plan", plan), link("evidence", hidden)])
+    study.configure(cli(study.lab, "snapshot", "After importing peer research"))
+    by_id, graph = rows()
+    assert set(by_id[method_consumer]["evidence_review"]["notices"]) == {method_notice, peer_notice}
+    assert by_id[partial_result]["evidence_review"] == {"state": "incomplete", "notices": [], "limited_coverage": True}
+    assert "evaluation_review_incomplete" in graph["coverage_reasons"] and hidden not in json.dumps(graph)
+
+
 def deferred_claims(root):
     study = Study(root)
     log = study.note("observation", "Uncorrected log", sources=["Test instrument"])
@@ -177,7 +266,7 @@ def deferred_claims(root):
 
 
 if __name__ == "__main__":
-    for scenario in (external_correction, corrected_justification, external_intermediate, deferred_claims):
+    for scenario in (external_correction, corrected_justification, external_intermediate, evaluated_findings, deferred_claims):
         with tempfile.TemporaryDirectory() as tmp:
             scenario(Path(tmp))
         print("PASS:", scenario.__name__)

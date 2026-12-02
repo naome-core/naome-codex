@@ -13,7 +13,7 @@ from pathlib import Path
 from integration import ENTRY, NAO, RELEASE, cli, initialize, instrument_cli, prompt, value
 
 
-def compact_query_avoids_link_reads(env, token, approved, control):
+def scoped_link_reads(env, token, lab, head, approved, control):
     source = Path(env["NAOME_CODEX_CONFIG"])
     config = source.with_name("counted-search.json")
     settings = json.loads(source.read_text())
@@ -43,7 +43,9 @@ with SearchSession() as session, patch.object(session, 'find', wraps=session.fin
     raw = subprocess.check_output([sys.executable, "-c", script, str(ENTRY.parent), token, approved],
                                   env={**env, "NAOME_CODEX_CONFIG": str(config)}, encoding="utf-8", timeout=30)
     short_count, full_count, compact, full = json.loads(raw)
-    assert short_count == 1 and full_count > short_count
+    native = cli(lab, "find", approved, "--head", head, "--scope", "calibration", "--mode", "lexical")
+    assert short_count == 1
+    assert full_count == (1 if native.get("links_scope") == "calibration" else 3), (native, full_count)
     assert all(full[key] == value for key, value in compact.items()) and "links" not in compact
     assert full["links"] == [{"role": "references", "target": control}]
 
@@ -192,7 +194,8 @@ def main():
                 launch_dir.rmdir()
             def call(token, query, **extra):
                 server.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                    "name": "search_research", "arguments": {"binding_token": token, "query": query, **extra},
+                    "name": "lookup_research", "arguments": {"binding_token": token, "query": query,
+                                                               "display": True, "detail": "full", **extra},
                 }}) + "\n")
                 server.stdin.flush()
                 return json.loads(server.stdout.readline())["result"]
@@ -228,7 +231,7 @@ def main():
                 assert exact["hits"][0]["record_id"] == approved and exact["hits"][0]["exact_id"]
                 assert exact["hits"][0]["links"] == [{"role": "references", "target": control}]
                 assert foreign not in json.dumps(exact)
-                compact_query_avoids_link_reads(env, token, approved, control)
+                scoped_link_reads(env, token, lab_a, head_a, approved, control)
                 assert result(token, foreign)["hits"] == []
                 assert result(token, newer)["hits"] == []
                 assert call(token, foreign, scope="another-project")["isError"]

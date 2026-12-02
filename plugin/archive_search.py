@@ -297,6 +297,7 @@ def search_research(bridge, binding, arguments, session, *, for_card=False, incl
     candidates = [hit for hit in report["hits"] if matches_scope(hit, scope)]
     card_record = (for_card and exact and len(candidates) == 1
                    and candidates[0]["id"] == query and candidates[0].get("exact_id") is True)
+    links_scoped = report.get("links_scope") == scope
     verified = {hit["id"]: True for hit in candidates}
     hits = []
     for hit in candidates:
@@ -309,13 +310,14 @@ def search_research(bridge, binding, arguments, session, *, for_card=False, incl
             target = link.get("target")
             if not isinstance(target, str) or not ID.fullmatch(target):
                 continue
-            if target not in verified:
+            # Older pinned Protocol binaries omit links_scope and need an exact scope check.
+            if not links_scoped and target not in verified:
                 lookup = session.find(head, scope, target, "lexical", 1, deadline)
                 verified[target] = any(
                     matches_scope(match, scope) and match["id"] == target and match.get("exact_id") is True
                     for match in lookup["hits"]
                 )
-            if verified[target]:
+            if links_scoped or verified[target]:
                 links.append({"role": link["role"], "target": target})
         hits.append({"record_id": hit["id"], "links": links, **{
             key: hit[key] for key in ("kind", "subject", "snippet", "location", "exact_id",

@@ -5,22 +5,23 @@ import signal
 import sys
 from pathlib import Path
 
-from acquisition import read_measurement_file
+from acquisition import ARTIFACT_FILE, read_artifact_file, read_measurement_file
 from agent_view import question_card_view, recent_view, record_view, search_view, write_view
 from archive_search import MAX_HITS, MODES, QUERY_LIMIT, RECEIPT_SOURCE, SearchSession, recheck_evidence, search_research
 from bridge import BRIDGE_ERRORS, Bridge, digest, encode
 from claim_review import assess, validate_replacement
 from evidence import (
-    COVERAGE_SCHEMA, ID, KINDS, RESEARCH_FIELDS, checked_statement, measurement, reading_value, record_details,
+    COVERAGE_SCHEMA, ID, KINDS, RESEARCH_FIELDS, REFUTED_ASSERTION, assertion_statement, measurement, reading_value, record_details,
     research_fields, research_inputs, workflow_fields,
 )
 from project import PROJECT, create_project
 from protocol_cli import DeliveryError
+from native_checks import NativeChecks
 from research_card import (
     QUESTION_CONTENT_KEY, RECENT_DETAILS_KEY, RESOURCE, TOOL_META, ResourceNotFound, card_data, read_resource,
     recent_card_data, research_text,
 )
-from research_view import exact_search_record, inspect_research
+from research_view import FOLLOW_UP_RESULT_LIMIT, exact_search_record, inspect_research
 from study import resume_study
 
 PLUGIN_VERSION = json.loads(Path(__file__).with_name("plugin.json").read_text())["version"]
@@ -45,14 +46,13 @@ DETAIL = {"enum": ["compact", "full"], "default": "compact"}
 RECORD_FIELDS = {
     "detail": DETAIL,
     "measurement_file": {"type": "string", "description": "Workspace-relative JSON file with one scalar measurement or one paired instrument reading."},
+    "artifact_file": {**ARTIFACT_FILE, "description": "Archive an exact workspace file (up to 256 KiB) with a method, observation, or result."},
     **TOKENS, **RESEARCH_FIELDS, "display": {"type": "boolean", "default": False},
     "category": {"type": "string", "enum": list(KINDS)},
     "title": {"type": "string", "maxLength": 180},
     "summary": {"type": "string", "maxLength": 6000},
     "sources": {"type": "array", "items": {"type": "string", "maxLength": 500}, "maxItems": 12,
                 "description": "Evidence URLs, file revisions or observed events."},
-    "linked_records": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
-    "delivery": {"type": "string", "enum": ["local"], "default": "local"},
 }
 RECORD_REQUIRED = ["binding_token", "category", "sources"]
 RECORD_ANNOTATIONS = {"readOnlyHint": False, "openWorldHint": False}
@@ -99,6 +99,10 @@ TOOLS = [
          "snapshot or directly linked confirmed Codex research and reports its coverage.",
          {**TOKENS, **READ_TARGET, "record_id": {"type": "string"},
           "tool_call_id": {"type": "string", "description": "Tool event in this chat and lab."},
+          "include_workflow": {"type": "boolean", "description": "In view=question, include methods, evaluations and visible revisions."},
+          "focus_result": {"type": "string", "description": "With include_workflow, rank follow-up plans for this result's remaining hypotheses."},
+          "focus_results": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": FOLLOW_UP_RESULT_LIMIT,
+                            "uniqueItems": True, "description": "With include_workflow, combine comparable results before ranking follow-up plans."},
           "view": {"enum": ["summary", "record", "question", "impact", "live_impact"], "default": "summary"}},
          ["binding_token"], annotations=READ_ONLY),
     tool("capture_research", "Record research quietly. Link structured method designs and result evaluations to their evidence.",
@@ -110,11 +114,8 @@ TOOLS = [
 ]
 
 
-def tool_result(receipt, *, card=False):
-    result = {"content": [{"type": "text", "text": encode(receipt)}], "isError": False}
-    if card:
-        result["structuredContent"] = receipt
-    return result
+def tool_result(receipt):
+    return {"content": [{"type": "text", "text": encode(receipt)}], "isError": False}
 
 
 def show_record(bridge, binding, arguments, search):
@@ -175,15 +176,10 @@ def do_tool(name, arguments, search):
         if detail not in ("compact", "full"):
             raise ValueError("Use compact or full detail.")
         compact = detail == "compact"
-    display = name != "capture_research"
-    if name in {"lookup_research", "show_research"}:
-        if not show:
-            display = arguments.pop("display", False)
-            if type(display) is not bool:
-                raise ValueError("display must be a boolean.")
-        name = "search_research" if "query" in arguments else "list_recent_research"
-    elif name == "capture_research":
-        name = "record_research"
+    browsing = name in {"lookup_research", "show_research"}
+    display = show or (name == "lookup_research" and arguments.pop("display", False))
+    if type(display) is not bool:
+        raise ValueError("display must be a boolean.")
     if name == "assess_research":
         identifier = arguments.get("record_id")
         if set(arguments) != {"binding_token", "record_id"} or not isinstance(identifier, str) or not ID.fullmatch(identifier):
@@ -202,7 +198,7 @@ def do_tool(name, arguments, search):
     destination = {"project": binding["project_name"], "lab": binding["lab_name"]}
     if name == "research_status":
         return tool_result({**destination, **bridge.status(binding)})
-    if name == "list_recent_research":
+    if browsing and "query" not in arguments:
         limit = arguments.get("limit", 1)
         if not (arguments.keys() <= {"binding_token", "limit", "source", *READ_TARGET}
                 and ("source" not in arguments or arguments["source"] == RECEIPT_SOURCE)
@@ -217,13 +213,13 @@ def do_tool(name, arguments, search):
             return tool_result(body)
         records, details = recent_card_data(receipt["records"])
         card = {**receipt, "records": records}
-        reply = tool_result(body if agent_tool else card)
+        reply = tool_result(body)
         if show or records:
             reply["structuredContent"] = card
         if details:
             reply["_meta"] = {RECENT_DETAILS_KEY: details}
         return reply
-    if name == "search_research":
+    if browsing:
         target = bridge.read_destination(binding, arguments)
         result = search_research(bridge, target, arguments, search, for_card=show, include_links=not compact or display)
         hits = result["hits"]
@@ -241,7 +237,7 @@ def do_tool(name, arguments, search):
         return tool_result(inspect_research(bridge, binding, arguments, search))
     if name == "retry_research_delivery":
         return tool_result(bridge.flush(binding))
-    if name != "record_research":
+    if name != "capture_research":
         raise ValueError("Unknown NAOME tool.")
     if not arguments.keys() <= RECORD_FIELDS.keys():
         raise ValueError("Invalid research record arguments.")
@@ -252,28 +248,39 @@ def do_tool(name, arguments, search):
     if type(display) is not bool:
         raise ValueError("display must be a boolean.")
     title, summary = arguments.get("title"), arguments.get("summary")
-    sources, supplied = arguments["sources"], arguments.get("linked_records", [])
+    sources = arguments["sources"]
     if not (
         category in KINDS
         and isinstance(sources, list) and len(sources) <= 12
         and all(isinstance(s, str) and 0 < len(s.strip()) <= 500 for s in sources)
-        and isinstance(supplied, list) and len(supplied) <= 12
-        and all(isinstance(s, str) and ID.fullmatch(s) for s in supplied)
     ):
         raise ValueError("Invalid research record fields.")
-    if arguments.get("delivery", "local") != "local":
-        raise ValueError("Naome Codex stores research records locally. Omit delivery or use local.")
-    references = sorted(set(supplied))
-    inputs = research_inputs(arguments, category, references)
+    inputs = research_inputs(arguments, category)
     documents = bridge.validate_inputs(binding, category, inputs)
-    workflow = workflow_fields(category, arguments, inputs, documents)
+
+    def read_hypotheses(identifiers):
+        return bridge.validate_inputs(binding, "method", [{"role": "claim", "target": identifier} for identifier in identifiers])
+
+    workflow = workflow_fields(category, arguments, inputs, documents, read_hypotheses)
     readings = [e["target"] for e in inputs if e["role"] == "reading"]
     assertion = arguments.get("assertion")
+    checked_difference = False
     if "assertion" in arguments:
         if category != "claim" or len(readings) != 1:
             raise ValueError("A structured assertion requires a claim with exactly one reading.")
         observed = documents[readings[0]]
-        statement = checked_statement(assertion, reading_value(observed))
+        reading = reading_value(observed)
+        statement = assertion_statement(assertion, reading)
+        if "difference_above" in assertion:
+            checks = NativeChecks(bridge, binding)
+            try:
+                checked_difference = checks.difference(assertion, reading)
+            except DeliveryError:
+                # The local queue retains the proposal and checks it before any later deposit.
+                pass
+            else:
+                if not checked_difference:
+                    raise ValueError(REFUTED_ASSERTION)
         if title not in (None, observed["subject"]) or summary not in (None, statement):
             raise ValueError("Omit title and summary on a checked claim. Its statement is generated from the assertion.")
         title, summary = observed["subject"], statement
@@ -288,6 +295,10 @@ def do_tool(name, arguments, search):
         arguments = {**arguments, "measurement": acquired}
         title = title or acquired.get("quantity") or acquired["gauge"]
         summary = summary or f"Read from {artifact['file']}."
+    if "artifact_file" in arguments:
+        if category not in ("method", "observation", "result"):
+            raise ValueError("Only a method, observation, or result accepts an artifact file.")
+        payload, artifact = read_artifact_file(bridge, binding, arguments["artifact_file"])
     if not (isinstance(title, str) and 0 < len(title.strip()) <= 180 and isinstance(summary, str)
             and 0 < len(summary.strip()) <= 6000):
         raise ValueError("Provide a title and summary for this record.")
@@ -297,7 +308,8 @@ def do_tool(name, arguments, search):
     scientific = research_fields(category, arguments, inputs, fields["summary"])
     scientific.update(workflow)
     if artifact:
-        scientific.update(acquisition="workspace_json", artifact=artifact)
+        scientific.update(acquisition="workspace_file" if "artifact_file" in arguments else "workspace_json",
+                          artifact=artifact)
     if category == "measurement":
         for edge in inputs:
             source = documents.get(edge["target"])
@@ -320,16 +332,18 @@ def do_tool(name, arguments, search):
         if len(replacements) != 1 or len(versions) != 1 or replacements == versions or "coverage" in arguments:
             raise ValueError("A replacement needs one distinct complete original measurement.")
         validate_replacement(documents[versions[0]], documents[replacements[0]])
-    identity = [category, title, fields, references]
-    if RESEARCH_FIELDS.keys() & arguments.keys():
+    # Keep the existing event prefix so queued and confirmed typed writes can still be retried.
+    identity = [category, title, fields, []]
+    if "artifact_file" in arguments or RESEARCH_FIELDS.keys() & arguments.keys():
         identity.extend([inputs, scientific])
     event = "research:" + digest(identity)
-    cites_measurement = any(doc["fields"].get("category") == "measurement" for doc in documents.values())
+    cites_measurement = any(edge["role"] != "references" and
+                            documents[edge["target"]]["fields"].get("category") == "measurement" for edge in inputs)
     replay_only = category == "claim" and (bool(readings) or cites_measurement) and assertion is None
     if bridge.pinned_by_destination:
         recheck_evidence(bridge, binding, arguments, search)
     offset = bridge.enqueue(binding, event, category, title, {**fields, **scientific}, inputs, replay_only=replay_only, payload=payload)
-    local = bridge.archive(binding, offset)
+    local = bridge.archive(binding, offset, checked_difference=checked_difference)
     document = local.pop("document")
     receipt = {"offset": offset, **destination, **local}
     if receipt["local_record"] and category in {"claim", "correction"}:

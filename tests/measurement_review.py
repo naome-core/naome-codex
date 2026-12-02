@@ -4,11 +4,78 @@ import json
 import os
 import re
 import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import tempfile
 from pathlib import Path
 
-from integration import NAO, call, cli, initialize, invoke, prompt, value
+from integration import NAO, call, cli, initialize, instrument_cli, invoke, prompt, value
+
+
+def concurrent_capture():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        workspace, lab, config, journal = (root / part for part in ("work", "lab", "config.json", "journal.sqlite"))
+        workspace.mkdir()
+        initialize(lab)
+        settings = {"nao": str(NAO), "projects": {"study": {"workspace": str(workspace), "lab": str(lab)}}}
+        config.write_text(json.dumps(settings))
+        env = {**os.environ, "NAOME_CODEX_CONFIG": str(config), "NAOME_CODEX_STATE": str(journal)}
+        token, _ = prompt(env, workspace, "parallel", "one")
+
+        def capture(category, **arguments):
+            return value(env, "capture_research", binding_token=token, category=category, **arguments)
+
+        scalar = {"quantity": "duration", "value": 12, "unit": "seconds"}
+        readings = [capture("measurement", title=title, summary=title, sources=["Counter output"],
+                            measurement=scalar)["local_record"] for title in ("First reading", "Second reading")]
+        settings["projects"]["study"]["search_head"] = cli(lab, "snapshot", "Measurements")
+        started, release = root / "reviewing", root / "release"
+        recorder = instrument_cli(root / "slow_review.py", "import sys, time\nfrom pathlib import Path\n"
+            f"started, release = Path({str(started)!r}), Path({str(release)!r})\n"
+            "if sys.argv[3:4] == ['discover'] and not started.exists():\n"
+            "    started.touch()\n"
+            "    end = time.monotonic() + 5\n"
+            "    while not release.exists() and time.monotonic() < end:\n"
+            "        time.sleep(0.01)\n")
+        settings["nao"] = str(recorder)
+        config.write_text(json.dumps(settings))
+        hook = {"cwd": str(workspace), "session_id": "parallel", "turn_id": "one",
+                "tool_name": "Bash", "tool_use_id": "parallel-tool", "tool_input": {},
+                "tool_response": {"exit_code": 0}}
+        assert invoke(env, "hook", {"hook_event_name": "PreToolUse", **hook}) == {}
+
+        for reading, corrected in zip(readings, (False, True)):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                claim = pool.submit(capture, "claim", error=corrected, sources=[], assertion=scalar,
+                                    inputs=[{"role": "reading", "target": reading}])
+                try:
+                    deadline = time.monotonic() + 5
+                    while not started.exists() and not claim.done() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    assert started.exists() and not claim.done()
+                    if corrected:
+                        notice = capture("correction", title="Correct the second reading", summary="Wrong reading",
+                                         sources=["Checked original"], inputs=[{"role": "target", "target": reading}])
+                        assert notice["local_record"]
+                    else:
+                        reply = invoke(env, "hook", {"hook_event_name": "PostToolUse", **hook})
+                        assert "systemMessage" not in reply, reply
+                        with closing(sqlite3.connect(journal)) as db:
+                            assert db.execute("SELECT record FROM entry WHERE event=?", ("tool:one:parallel-tool",)).fetchone()[0]
+                            assert not db.execute("SELECT 1 FROM tool_start WHERE call_id='parallel-tool'").fetchone()
+                    assert not claim.done()
+                finally:
+                    release.touch()
+                result = claim.result()
+                if corrected:
+                    assert "cited reading has a correction" in result
+                else:
+                    assert result["local_record"]
+            started.unlink()
+            release.unlink()
+    print("PASS: tool completions persist during review, and a concurrent correction prevents a stale claim.")
 
 
 def main():
@@ -113,11 +180,18 @@ def main():
         cfg.write_text(json.dumps(settings))
         queued = write("claim", assertion={"difference_above": 8, "unit": "tokens"}, inputs=[edge("reading", latest_reading)])
         assert queued["local_record"] is None
+        rejected = write("claim", assertion={"difference_above": 99, "unit": "tokens"}, inputs=[edge("reading", latest_reading)])
+        assert rejected["local_record"] is None and rejected["pending_local"] == 2
         settings["nao"] = str(NAO)
         cfg.write_text(json.dumps(settings))
         token, _ = prompt(env, workspace, "study", "recover")
         status = value(env, "research_status", binding_token=token)
         assert status["chat_pending_reviews"] == status["chat_pending_local"] == 0
+        assert status["rejected_local"] == 1
+        with closing(sqlite3.connect(journal)) as db:
+            retained = db.execute("SELECT record,document,local_rejection FROM entry WHERE local_rejection IS NOT NULL").fetchone()
+            assert retained[0] is None and json.loads(retained[1])["fields"]["assertion"]["difference_above"] == 99
+            assert "refutes this assertion" in retained[2]
         latest = value(env, "lookup_research", binding_token=token)["records"][0]
         assert latest["review"]["assessment"]["standing"] == "supported"
         print("PASS: invalid claims rejected before deposit, card and quiet writes share an ID, scoped corrections, ambiguous replacements, native reassessment, replay and recovery.")
@@ -125,3 +199,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    concurrent_capture()

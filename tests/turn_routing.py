@@ -35,7 +35,7 @@ def main():
         session = "one-codex-chat"
 
         def archive(token, title):
-            return value(env, "record_research", binding_token=token, category="hypothesis",
+            return value(env, "capture_research", binding_token=token, category="hypothesis", detail="full",
                          title=title, summary="A distinct local destination.", sources=[])
 
         def tool_event(turn, identifier):
@@ -81,11 +81,11 @@ def main():
         recovered = value(env, "retry_research_delivery", binding_token=a2)
         assert recovered["chat_pending_local"] == 0, recovered
 
-        selected = value(env, "list_recent_research", binding_token=a2, lab="B")["records"][0]
+        selected = value(env, "lookup_research", binding_token=a2, lab="B")["records"][0]
         assert selected["title"] == "Evidence for B"
         head = cli(lab_b, "snapshot", "Archive B", "--root", selected["record_id"])
         assert cli(lab_b, "show", head, selected["record_id"])["subject"] == "Evidence for B"
-        assert value(env, "list_recent_research", binding_token=a2)["records"][0]["record_id"] == first["local_record"]
+        assert value(env, "lookup_research", binding_token=a2)["records"][0]["record_id"] == first["local_record"]
         with closing(sqlite3.connect(journal)) as db, db:
             assert db.execute("SELECT count(*) FROM entry WHERE record IS NULL").fetchone()[0] == 0
 
@@ -93,7 +93,7 @@ def main():
         config.write_text(json.dumps(settings))
         unselected, context = prompt(env, workspace, session, "four")
         assert "No lab is selected" in context
-        assert "Use select_lab" in value(env, "record_research", error=True, binding_token=unselected,
+        assert "Use select_lab" in value(env, "capture_research", error=True, binding_token=unselected,
                                         category="hypothesis", title="Needs a lab", summary="No default.", sources=[])
         value(env, "select_lab", binding_token=unselected, lab="B", remember=True)
         lookup = value(env, "inspect_research", binding_token=unselected, tool_call_id="late", view="record")

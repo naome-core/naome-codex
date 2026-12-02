@@ -152,8 +152,7 @@ def main():
         }
         assert descriptors["lookup_research"]["annotations"]["readOnlyHint"] is True
         assert descriptors["capture_research"]["annotations"]["readOnlyHint"] is False
-        assert "record_research" not in descriptors
-        assert descriptors["capture_research"]["inputSchema"]["properties"]["delivery"]["enum"] == ["local"]
+        assert "delivery" not in descriptors["capture_research"]["inputSchema"]["properties"]
         card_tools = {name: item["_meta"] for name, item in descriptors.items() if "_meta" in item}
         assert card_tools.keys() == {"show_research"}
         assert all(meta == {"ui": {"resourceUri": uri}, "openai/ui": {"preferredModelDisplayMode": "inline"}}
@@ -170,8 +169,8 @@ def main():
         assert "ui/initialize" in resource["text"]
         assert responses[4]["error"]["code"] == -32002
         assert responses[5]["result"] == {"resourceTemplates": []}
-        assert responses[6]["result"]["contents"] == [{**resource, "uri": legacy_uri}]
-        assert responses[7]["result"]["contents"] == [{**resource, "uri": previous_uri}]
+        assert responses[6]["error"]["code"] == -32002
+        assert responses[7]["error"]["code"] == -32002
 
         def show_local(node, identifier):
             snapshot = cli(node, "snapshot", "Integration local readback",
@@ -180,7 +179,7 @@ def main():
 
         token = token_for(work, "repository-session", "offline-capture")
         assert json.loads(tool("research_status", token)[1])["pending_local"] == 0
-        empty = call_tool("list_recent_research", token)
+        empty = call_tool("lookup_research", token)
         assert json.loads(empty["content"][0]["text"])["records"] == []
         assert "structuredContent" not in empty
         assert call_tool("show_research", token)["structuredContent"]["records"] == []
@@ -192,8 +191,8 @@ def main():
         assert fresh == {"project": "repo-research", "lab": "default", "scope": "repo-research",
                          "source": "codex_archive_receipts", "mode": "lexical", "hits": [],
                          "coverage": "limited", "limited_coverage": True}
-        hypothesis = call_tool("record_research", token, category="hypothesis",
-                               title="Offline hypothesis", summary="The archive is available locally.", sources=[])
+        hypothesis = call_tool("capture_research", token, category="hypothesis",
+                               title="Offline hypothesis", summary="The archive is available locally.", sources=[], display=True)
         status = json.loads(hypothesis["content"][0]["text"])
         assert not hypothesis["isError"]
         assert status["pending_local"] == 0
@@ -201,14 +200,20 @@ def main():
         offline = show_local(lab, origin)
         assert offline["subject"] == "Offline hypothesis" and "naome_job" not in offline["fields"]
         assert hypothesis["structuredContent"]["record_id"] == origin
-        failed, message = tool("record_research", token, category="hypothesis", title="Assigned",
+        failed, message = tool("capture_research", token, category="hypothesis", title="Assigned",
                                summary="This call requests a removed destination.", sources=[], delivery="assigned")
-        assert failed and "stores research records locally" in message
+        assert failed and "Invalid research record arguments" in message
+        for retired in ("record_research", "search_research", "list_recent_research"):
+            assert "Unknown NAOME tool" in tool(retired, token)[1]
 
         summary = "The recovered archive contained the record and its references. " * 4
         sources = ["Synthetic fixture: <sample label>", "Synthetic fixture: archive readback"]
-        recorded = call_tool("record_research", token, category="result", title="  Offline readback  ",
-                             summary=summary, sources=sources, linked_records=[origin, origin])
+        citation = {"role": "references", "target": origin}
+        retired, message = tool("capture_research", token, category="result", title="Offline readback",
+                                summary=summary, sources=sources, linked_records=[origin])
+        assert retired and "Invalid research record arguments" in message
+        recorded = call_tool("capture_research", token, category="result", title="  Offline readback  ",
+                             summary=summary, sources=sources, inputs=[citation, citation], display=True)
         assert not recorded["isError"]
         record = json.loads(recorded["content"][0]["text"])["local_record"]
         card = recorded["structuredContent"]
@@ -225,7 +230,7 @@ def main():
         assert archived["fields"]["summary"] == summary.strip() and archived["fields"]["sources"] == sources
         assert [(entry["role"], entry["target"]) for entry in archived["inputs"]] == [("references", origin)]
         short_receipt = call_tool("capture_research", token, category="result", title=card["title"],
-                                  summary=summary, sources=sources, linked_records=[origin])
+                                  summary=summary, sources=sources, inputs=[citation])
         assert set(short_receipt) == {"isError", "content"} and not short_receipt["isError"]
         assert json.loads(short_receipt["content"][0]["text"])["local_record"] == record
         shown = call_tool("show_research", token, record_id=record)
@@ -234,14 +239,14 @@ def main():
 
         # A newer receipt in a different project must stay separate even on a shared lab.
         other_token = token_for(desk, "other-project-receipts")
-        other = call_tool("record_research", other_token, category="hypothesis",
-                          title="Other project's receipt", summary="This lab is shared by two projects.", sources=[])
+        other = call_tool("capture_research", other_token, category="hypothesis",
+                          title="Other project's receipt", summary="This lab is shared by two projects.", sources=[], display=True)
         assert not other["isError"] and other["structuredContent"]["record_id"] != record
         assert hook("Stop", work, "repository-session", turn_id="offline-capture") == {}
         reader = token_for(work, "reader-session")
 
         config.write_text(json.dumps({"nao": str(temp / "unavailable"), "projects": projects}))
-        queued = call_tool("record_research", token, category="method",
+        queued = call_tool("capture_research", token, category="method",
                            title="Deferred locally", summary="Repeat the readback.", sources=[])
         status = json.loads(queued["content"][0]["text"])
         assert not queued["isError"] and status["pending_local"] == 1 and status["local_record"] is None
@@ -255,12 +260,11 @@ def main():
                                      title="Missing evidence", summary="This result needs provenance.", sources=[])
         assert rejected_capture["isError"] and set(rejected_capture) == {"isError", "content"}
         assert "need evidence references" in rejected_capture["content"][0]["text"]
-        recent_result = call_tool("list_recent_research", reader, limit=10)
+        recent_result = call_tool("lookup_research", reader, limit=10, detail="full", display=True)
         assert not recent_result["isError"], recent_result
-        recent = json.loads(recent_result["content"][0]["text"])
+        recent = recent_result["structuredContent"]
         displayed = call_tool("show_research", reader, limit=10)
         assert all(displayed[key] == recent_result[key] for key in ("structuredContent", "_meta"))
-        assert recent_result["structuredContent"] == recent
         assert recent_result["_meta"] == {"naome/research-details": {
             record: {"summary": summary.strip(), "sources": sources, "linked_records": [origin]},
             origin: {"summary": "The archive is available locally.", "sources": [], "linked_records": [],
@@ -306,20 +310,20 @@ def main():
         assert not scoped["isError"]
         report = json.loads(scoped["content"][0]["text"])
         assert report["scope"] == "study" and report["hits"] == []
-        assert json.loads(tool("list_recent_research", reader)[1])["records"] == recent["records"][:1]
-        assert tool("list_recent_research", reader, limit=True)[0]
-        assert tool("list_recent_research", reader, lab="other")[0]
+        assert call_tool("show_research", reader)["structuredContent"]["records"] == recent["records"][:1]
+        assert tool("show_research", reader, limit=True)[0]
+        assert tool("show_research", reader, lab="other")[0]
         config.write_text(json.dumps({"nao": str(NAO), "projects": projects}))
         expired = token
         token = token_for(work, "repository-session", "offline-retry")
-        rejected = call_tool("record_research", expired, category="method",
+        rejected = call_tool("capture_research", expired, category="method",
                              title="Expired", summary="A previous turn cannot write.", sources=[])
         assert rejected["isError"] and "structuredContent" not in rejected and "_meta" not in rejected
-        assert tool("list_recent_research", expired)[0]
+        assert tool("show_research", expired)[0]
         recovered = json.loads(tool("research_status", token)[1])
         assert recovered["pending_local"] == 0
         assert show_local(lab, recovered["local_record"])["subject"] == "Deferred locally"
-        assert json.loads(tool("list_recent_research", reader)[1])["records"][0]["record_id"] == (
+        assert call_tool("show_research", reader)["structuredContent"]["records"][0]["record_id"] == (
             recovered["local_record"])
 
         # Rename the enrolled workspace and preserve its journal, then read a second
@@ -341,34 +345,34 @@ def main():
             assert '"other-research":["default"]' in context
             previous = reader
             reader = re.search(r"binding_token ([A-Za-z0-9_-]+)", context)[1]
-            assert tool("list_recent_research", previous)[0]
-            own = call_tool("list_recent_research", reader)["structuredContent"]
+            assert tool("show_research", previous)[0]
+            own = call_tool("show_research", reader)["structuredContent"]
             assert own["project"] == "repo" and own["records"][0]["record_id"] == recovered["local_record"]
 
         other_target = {"project": "other-research", "lab": "default"}
-        selected = call_tool("list_recent_research", reader, **other_target)["structuredContent"]
+        selected = call_tool("show_research", reader, **other_target)["structuredContent"]
         assert (selected["project"], selected["lab"]) == ("other-research", "default")
         assert [item["record_id"] for item in selected["records"]] == [other_record]
-        search = call_tool("search_research", reader, query=other_record, **other_target)["structuredContent"]
+        search = call_tool("lookup_research", reader, query=other_record, display=True, detail="full", **other_target)["structuredContent"]
         pinned_card = call_tool("show_research", reader, query=other_record, **other_target)
         assert pinned_card["structuredContent"]["record_id"] == other_record
         pinned_card_details = json.loads(pinned_card["content"][0]["text"])
         assert (pinned_card_details["source"], pinned_card_details["head"], pinned_card_details["scope"]) == (
             "protocol_snapshot", other_head, "desk-research")
-        assert search == call_tool("lookup_research", reader, query=other_record, display=True, **other_target)["structuredContent"]
+        assert search == call_tool("lookup_research", reader, query=other_record, display=True, detail="full", **other_target)["structuredContent"]
         assert search["project"] == "other-research" and search["hits"][0]["record_id"] == other_record
         background = call_tool("lookup_research", reader, query=other_record, detail="full", **other_target)
         assert set(background) == {"isError", "content"} and not background["isError"]
         assert json.loads(background["content"][0]["text"]) == search
-        failed, body = tool("search_research", reader, query=record, **other_target)
+        failed, body = tool("lookup_research", reader, query=record, **other_target)
         assert not failed and json.loads(body)["hits"] == []
-        assert tool("list_recent_research", reader, project="repo-research")[0]
-        assert tool("list_recent_research", reader, project="other research")[0]
-        assert tool("list_recent_research", reader, project="other-research", lab="unknown")[0]
-        assert tool("record_research", reader, category="method", title="Unexpected write",
+        assert tool("show_research", reader, project="repo-research")[0]
+        assert tool("show_research", reader, project="other research")[0]
+        assert tool("show_research", reader, project="other-research", lab="unknown")[0]
+        assert tool("capture_research", reader, category="method", title="Unexpected write",
                     summary="A read target cannot authorize a write.", sources=[], **other_target)[0]
         assert json.loads(tool("research_status", reader)[1])["project"] == "repo"
-        search = call_tool("search_research", reader, query=record)["structuredContent"]
+        search = call_tool("lookup_research", reader, query=record, display=True)["structuredContent"]
         assert search["project"] == "repo" and search["hits"][0]["record_id"] == record
         excluded = call_tool("lookup_research", reader, query=recovered["local_record"])
         assert not excluded["isError"]
@@ -400,8 +404,8 @@ def main():
         invalid = {**renamed, "other-research": {**renamed["other-research"], "default_lab": "absent"}}
         config.write_text(json.dumps({"nao": str(NAO), "projects": invalid}))
         reader = token_for(work, "reader-session", "invalid-neighbor")
-        assert call_tool("list_recent_research", reader)["structuredContent"]["project"] == "repo"
-        failed, error = tool("list_recent_research", reader, **other_target)
+        assert call_tool("show_research", reader)["structuredContent"]["project"] == "repo"
+        failed, error = tool("show_research", reader, **other_target)
         assert failed and "other-research" in error and "default_lab" in error, error
         own_config_error = hook("UserPromptSubmit", desk, "desk-session", turn_id="invalid-own")[
             "hookSpecificOutput"]["additionalContext"]

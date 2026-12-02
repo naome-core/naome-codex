@@ -4,7 +4,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 RESEARCH_ENTRY = (
     "({row}.record IS NOT NULL AND ({row}.event GLOB 'research:*' "
     "OR json_extract({row}.document,'$.fields.acquisition')='tool_structured_content'))"
@@ -31,13 +31,12 @@ SCHEMA = (
     """
     CREATE TABLE IF NOT EXISTS entry (
         session TEXT NOT NULL, offset INTEGER NOT NULL, event TEXT NOT NULL,
-        document TEXT NOT NULL, record TEXT,
+        document TEXT NOT NULL, record TEXT, local_rejection TEXT,
         captured_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY(session, offset), UNIQUE(session, event)
     );
     """,
     "CREATE INDEX IF NOT EXISTS entry_record ON entry(record) WHERE record IS NOT NULL;",
-    "CREATE INDEX IF NOT EXISTS entry_pending ON entry(session,offset) WHERE record IS NULL;",
     RESEARCH_RECEIPTS_INDEX,
     """
     CREATE INDEX IF NOT EXISTS entry_tool_call ON entry(session,json_extract(document,'$.fields.tool_call_id'))
@@ -58,11 +57,6 @@ SCHEMA = (
         session TEXT NOT NULL, turn TEXT NOT NULL, destination TEXT, lab_name TEXT,
         token TEXT UNIQUE, issue TEXT, cwd TEXT, PRIMARY KEY(session, turn)
     );
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS measurement_payload (
-        session TEXT, offset INTEGER, bytes BLOB NOT NULL, PRIMARY KEY(session,offset)
-    ) WITHOUT ROWID;
     """,
     """
     CREATE TABLE IF NOT EXISTS resumed_study (
@@ -141,6 +135,12 @@ def prepare_journal(db):
             return
         for statement in SCHEMA:
             db.execute(statement)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='measurement_payload'").fetchone():
+            db.execute("ALTER TABLE measurement_payload RENAME TO queued_payload")
+        else:
+            db.execute("""CREATE TABLE IF NOT EXISTS queued_payload (
+                session TEXT, offset INTEGER, bytes BLOB NOT NULL, PRIMARY KEY(session,offset)
+            ) WITHOUT ROWID""")
         if "cwd" not in {row[1] for row in db.execute("PRAGMA table_info(turn_route)")}:
             db.execute("ALTER TABLE turn_route ADD COLUMN cwd TEXT")
         applied = {row[0] for row in db.execute("SELECT name FROM journal_migration")}
@@ -167,6 +167,11 @@ def prepare_journal(db):
                 SELECT session,record,'correction' FROM entry WHERE record IS NOT NULL
                 AND json_extract(document,'$.fields.category')='correction'""")
             db.execute("INSERT INTO journal_migration VALUES ('review-generation')")
+        if "local_rejection" not in {row[1] for row in db.execute("PRAGMA table_info(entry)")}:
+            db.execute("ALTER TABLE entry ADD COLUMN local_rejection TEXT")
+        db.execute("DROP INDEX IF EXISTS entry_pending")
+        db.execute("CREATE INDEX entry_pending ON entry(session,offset) WHERE record IS NULL AND local_rejection IS NULL")
+        db.execute("CREATE INDEX IF NOT EXISTS entry_rejected ON entry(session) WHERE local_rejection IS NOT NULL")
         db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 

@@ -6,10 +6,6 @@ from pathlib import Path
 from evidence import ID
 
 URI = "ui://naome/research-card-v5.html"
-LEGACY_URIS = (
-    "ui://naome/research-card-v1.html", "ui://naome/research-card-v2.html",
-    "ui://naome/research-card-v3.html", "ui://naome/research-card-v4.html",
-)
 MIME_TYPE = "text/html;profile=mcp-app"
 DETAILS_KEY = "naome/research-block"
 RECENT_DETAILS_KEY = "naome/research-details"
@@ -31,7 +27,7 @@ def card_html():
 
 
 def read_resource(uri):
-    if uri != URI and uri not in LEGACY_URIS:
+    if uri != URI:
         raise ResourceNotFound("Unknown Naome resource.")
     return {"contents": [{**RESOURCE, "uri": uri, "text": card_html(), "_meta": {
         "ui": {

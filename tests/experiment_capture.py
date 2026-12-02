@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from integration import ENTRY, NAO, call, cli, initialize, invoke, prompt, value
+from integration import ENTRY, NAO, call, cli, initialize, instrument_cli, invoke, prompt, value
 
 
 def check(root):
@@ -155,6 +155,10 @@ def check(root):
     queued = from_file()
     assert queued["local_record"] is None and queued["pending_local"] == 1
     assert from_file()["offset"] == queued["offset"]
+    # This is the v1 journal layout for already queued measurement bytes.
+    with closing(sqlite3.connect(env["NAOME_CODEX_STATE"])) as db, db:
+        db.execute("ALTER TABLE queued_payload RENAME TO measurement_payload")
+        db.execute("PRAGMA user_version=1")
     file.write_text(json.dumps(wrong))
     (root / "unavailable").rename(lab)
     assert tool("retry_research_delivery")["pending_local"] == 0
@@ -185,6 +189,136 @@ def check(root):
         file.unlink()
         file.symlink_to(external)
         assert from_file(error=True)
+
+
+def research_files(root):
+    lab, work, cfg = (root / name for name in ("lab", "work", "config.json"))
+    initialize(lab)
+    work.mkdir()
+    (work / "evidence").mkdir()
+    nested = work / "separate"
+    nested.mkdir()
+    network_started = root / "network-started"
+    network = instrument_cli(root / "network.py", "import sys\nfrom pathlib import Path\n"
+                             f"Path({str(network_started)!r}).touch()\nsys.exit(1)\n")
+    cfg.write_text(json.dumps({"nao": str(NAO), "network": {"command": str(network)}, "projects": {
+        "study": {"workspace": str(work), "lab": str(lab)}, "other": {"workspace": str(nested), "lab": str(lab)},
+    }}))
+    env = dict(os.environ, NAOME_CODEX_CONFIG=str(cfg), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
+    token, _ = prompt(env, work, "research-files", "capture")
+
+    def capture(category, title, *, artifact=None, sources=(), **kw):
+        if artifact is not None:
+            kw["artifact_file"] = artifact
+        return value(env, "capture_research", binding_token=token, category=category, title=title, summary=title,
+                     sources=list(sources), **kw)
+
+    def inspect(identifier, **kw):
+        return value(env, "inspect_research", binding_token=token, record_id=identifier, **kw)
+
+    question = capture("question", "What did the river gauge station report in May?")["local_record"]
+    question_input = {"role": "question", "target": question}
+    tool_event = {"cwd": str(work), "session_id": "research-files", "turn_id": "capture",
+                  "tool_name": "Bash", "tool_use_id": "local-log", "tool_input": {"command": "read the gauge log"},
+                  "tool_response": {"exit_code": 0, "output": "Raw tool output"}}
+    invoke(env, "hook", {"hook_event_name": "PreToolUse", **tool_event})
+    invoke(env, "hook", {"hook_event_name": "PostToolUse", **tool_event})
+    completion = value(env, "inspect_research", binding_token=token, tool_call_id="local-log", view="record")
+    assert completion["fields"]["exit_code"] == 0 and "Raw tool output" not in json.dumps(completion)
+    formal_question = capture("question", "Does right addition by zero preserve every natural number?")["local_record"]
+    cases = [
+        ("observation", "Gauge readings", "gauge.csv", "text/csv", b"day,height_m\r\n1,0.42\r\n2,0.51\r\n", "Table 2"),
+        ("observation", "Station move in a local register", "evidence/register.txt", "text/plain",
+         "Gauge moved downstream on 30 April. – Register\n".encode(), "Page 7"),
+        ("observation", "Gauge export run log", "evidence/gauge.log", "text/plain",
+         b"export complete: 2 rows\n", None),
+        ("method", "Proof script for the additive identity", "invariant.lean", "text/x-lean",
+         b"example (n : Nat) : n + 0 = n := by simp\n", None),
+        ("result", "Output of the sediment model", "model.bin", "application/octet-stream", b"\x00\xff\x01", None),
+        ("result", "No records matched the exclusion audit", "excluded.jsonl", "application/x-ndjson", b"", None),
+    ]
+    samples = []
+    for kind, title, file, media, raw, locator in cases:
+        (work / file).write_bytes(raw)
+        artifact = {"file": file, "media_type": media, **({"locator": locator} if locator else {})}
+        context = [{"role": "question", "target": formal_question}] if file.endswith(".lean") else [question_input]
+        receipt = capture(kind, title, artifact=artifact, inputs=context)
+        identifier = receipt["local_record"]
+        assert identifier and capture(kind, title, artifact=artifact, inputs=context) == receipt
+        samples.append((identifier, artifact, raw))
+
+    gauge, register = [sample[0] for sample in samples[:2]]
+    plan = capture("method", "Compare two recorded positions and check station history", inputs=[question_input], design={
+        "approach": "Subtract the first recorded height from the second. Read the register for changes in station context.",
+        "scope": "The two available May readings and the station move recorded in the register.",
+        "criterion": "Direction and size of the difference plus any source limitation that affects comparison.",
+        "outcome_access": "seen",
+    })["local_record"]
+    inputs = [question_input, {"role": "plan", "target": plan},
+              {"role": "source-input", "target": gauge,
+               "coverage": {"profile": "table-rows", "selector": {"ranges": [[0, 2]], "columns": ["height_m"]}}},
+              {"role": "evidence", "target": register}]
+    conclusion = capture("result", "The readings increased by 0.09 m across two days", inputs=inputs, evaluation={
+        "outcome": "descriptive", "basis": "The gauge recorded 0.42 m and 0.51 m on the two available days.",
+        "limits": "The register documents a station move. The two days do not establish a monthly trend.",
+        "next_check": "Compare the relocated station against the contemporaneous reference gauge.",
+    })["local_record"]
+    assert inspect(conclusion)["evaluation"]["outcome"] == "descriptive"
+    assert {edge["target"] for edge in inspect(conclusion)["inputs"]} == {question, plan, gauge, register}
+    claim = capture("claim", "The first two daily readings increased", inputs=[
+        question_input, {"role": "evidence", "target": conclusion},
+    ])["local_record"]
+    assert inspect(claim)["statement"] == "The first two daily readings increased"
+    card = call(env, "show_research", binding_token=token, record_id=register)
+    assert "artifact" in json.loads(card["content"][0]["text"])
+    assert "register.txt" not in json.dumps(card["structuredContent"])
+
+    artifact = {"file": "gauge.csv", "media_type": "text/csv"}
+    path = work / artifact["file"]
+    old_bytes = path.read_bytes()
+    lab.rename(root / "unavailable")
+    pending = capture("observation", "Compare same-named source revisions", artifact=artifact)
+    assert pending["local_record"] is None and pending["pending_local"] == 1
+    path.write_bytes(b"day,height_m\n1,0.49\n")
+    (root / "unavailable").rename(lab)
+    assert value(env, "retry_research_delivery", binding_token=token)["pending_local"] == 0
+    old = value(env, "lookup_research", binding_token=token)["records"][0]["record_id"]
+    new = capture("observation", "Compare same-named source revisions", artifact=artifact)["local_record"]
+    assert new != old
+    samples.extend(((old, artifact, old_bytes), (new, artifact, path.read_bytes())))
+
+    snapshot = cli(lab, "snapshot", "Recover exact research evidence")
+    for identifier, specification, raw in samples:
+        provenance = inspect(identifier)["artifact"]
+        descriptor = provenance["descriptor"]
+        assert provenance == {**specification, "descriptor": descriptor, "sha256": hashlib.sha256(raw).hexdigest(),
+                              "bytes": len(raw)}
+        native = cli(lab, "show", snapshot, identifier)
+        assert native["fields"]["artifact"] == provenance
+        assert any(edge["role"] == "payload" and edge["target"] == descriptor for edge in native["inputs"])
+        payload = cli(lab, "show", snapshot, descriptor)["fields"]
+        assert payload["media"] == specification["media_type"] and payload["sha256"] == provenance["sha256"]
+        restored = root / "recovered"
+        cli(lab, "recover", snapshot, descriptor, restored, "--bytes", str(max(1, len(raw))))
+        assert restored.read_bytes() == raw
+        restored.unlink()
+
+    assert "measured occurrence" in capture("claim", "A table alone is not a checked reading",
+                                            inputs=[{"role": "reading", "target": gauge}], error=True)
+    assert capture("measurement", "Use the measurement profile", artifact=artifact, error=True)
+    assert capture("observation", "Invalid media type", artifact={**artifact, "media_type": "../csv"}, error=True)
+    assert capture("observation", "Invalid locator", artifact={**artifact, "locator": " "}, error=True)
+    assert capture("observation", "Absolute path", artifact={**artifact, "file": str(path)}, error=True)
+    assert capture("observation", "Traversal", artifact={**artifact, "file": "../config.json"}, error=True)
+    (nested / "data.csv").write_bytes(old_bytes)
+    assert capture("observation", "Different project", artifact={**artifact, "file": "separate/data.csv"}, error=True)
+    path.write_bytes(b"x" * (256 * 1024 + 1))
+    assert "exceeds 256 KiB" in capture("observation", "Over archive limit", artifact=artifact, error=True)
+    if os.name != "nt":
+        path.unlink()
+        path.symlink_to(cfg)
+        assert capture("observation", "Outside project", artifact=artifact, error=True)
+    assert not network_started.exists(), "Local capture or readback launched Network."
 
 
 def worktree_file(root):
@@ -225,8 +359,8 @@ def interleaved_delivery(root):
     request = {"method": "tools/call", "params": {"name": "capture_research", "arguments": args}}
     archive = Bridge.archive
 
-    def confirm_after_read(bridge, binding, offset):
-        queued = archive(bridge, binding, offset, budget=0)
+    def confirm_after_read(bridge, binding, offset, **verification):
+        queued = archive(bridge, binding, offset, budget=0, **verification)
         assert queued["local_record"] is None
         confirmed = archive(Bridge(), binding, offset)
         assert confirmed["local_record"]
@@ -234,7 +368,7 @@ def interleaved_delivery(root):
 
     with patch.dict(os.environ, env), patch.object(Bridge, "archive", confirm_after_read), SearchSession() as session:
         reply = dispatch(request, session)
-    assert not reply["isError"] and "structuredContent" not in reply
+    assert not reply["isError"] and "structuredContent" not in reply, reply
     status = json.loads(reply["content"][0]["text"])
     assert status["local_record"] is None and status["pending_local"] == 1
     retried = call(env, "capture_research", **args)
@@ -253,6 +387,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         check(root)
+        research_files(root / "artifact-cases")
         worktree_file(root / "worktree-case")
         interleaved_delivery(root / "interleaved-case")
-    print("PASS: invocation context, structured acquisition, file recovery and coherent interleaved receipts.")
+    print("PASS: invocation context, research file recovery, queued measurement upgrades and coherent interleaved receipts.")

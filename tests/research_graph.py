@@ -8,6 +8,8 @@ from pathlib import Path
 
 from integration import NAO, call, cli, initialize, instrument_cli, invoke, prompt, value
 
+NETWORK = os.environ.get("NAOME_CODEX_NETWORK")
+
 
 def link(role, target, **kwargs):
     return {"role": role, "target": target, **kwargs}
@@ -19,7 +21,13 @@ def workflow_records():
         lab, work, config = (root / name for name in ("lab", "work", "config.json"))
         work.mkdir()
         initialize(lab)
-        config.write_text(json.dumps({"nao": str(NAO), "projects": {"study": {"workspace": str(work), "lab": str(lab)}}}))
+        study = {"workspace": str(work), "lab": str(lab)}
+        settings = {"nao": str(NAO), "projects": {"study": study}}
+
+        def configure():
+            config.write_text(json.dumps(settings), encoding="utf-8")
+
+        configure()
         env = dict(os.environ, NAOME_CODEX_CONFIG=str(config), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
         token, _ = prompt(env, work, "interdisciplinary", "first")
 
@@ -32,7 +40,7 @@ def workflow_records():
 
         first = capture("question", "When did the archive open?")["local_record"]
         second = capture("question", "Who could attend?")["local_record"]
-        ask_first = link("question", first)
+        ask_first, ask_second = link("question", first), link("question", second)
         design = {"approach": "Compare the dated register and announcement", "scope": "Two primary sources",
                   "criterion": "An entry reporting a completed opening gives evidence of the date",
                   "outcome_access": "seen", "stopping_rule": "Compare the two named sources"}
@@ -41,6 +49,12 @@ def workflow_records():
                                          design={**design, "outcome_access": "verified_unseen"}, error=True)
         method = capture("method", "Compare sources", inputs=[ask_first], design=design)["local_record"]
         assert inspect(method)["design"] == design
+        revised_design = {**design, "scope": "Two primary sources and a visitor log"}
+        revision = link("previous-version", method)
+        assert "same kind for this question" in capture("method", "Extend the earlier search", design=revised_design,
+                                                        inputs=[ask_second, revision], error=True)
+        updated_method = capture("method", "Extend the earlier search", design=revised_design,
+                                 inputs=[ask_first, revision])["local_record"]
         evidence = capture("observation", "One source is a proposed date", sources=["Announcement, line 7"],
                            inputs=[ask_first, link("plan", method)])["local_record"]
         evaluation = {"outcome": "inconclusive", "basis": "The announcement names a planned date only.",
@@ -52,7 +66,7 @@ def workflow_records():
                                            inputs=[ask_first, link("plan", method), link("source-input", second)],
                                            evaluation=evaluation, error=True)
         support = [link("plan", method), link("evidence", evidence)]
-        assert "belong to its question" in capture("result", "Date remains open", inputs=[link("question", second), *support],
+        assert "belong to its question" in capture("result", "Date remains open", inputs=[ask_second, *support],
                                                   evaluation=evaluation, error=True)
         assert "Only a result" in capture("claim", "Date remains open", inputs=[ask_first, *support],
                                           evaluation=evaluation, error=True)
@@ -60,9 +74,49 @@ def workflow_records():
         assert capture("result", "Date remains open", inputs=[ask_first, *support], evaluation=evaluation)["local_record"] == result
         summary = inspect(result)
         assert summary["evaluation"] == evaluation and "review" not in summary
+        visitor_log = capture("observation", "A log records the first readers", sources=["Visitor log, first entry"],
+                              inputs=[ask_first, link("plan", updated_method)])["local_record"]
+        updated_evaluation = {"outcome": "supported", "basis": "The log timestamps the first public visit.",
+                              "limits": "Earlier staff visits may have been unrecorded."}
+        updated_inputs = [ask_first, link("plan", updated_method), link("evidence", visitor_log)]
+        for invalid in ([link("previous-version", method)],
+                        [link("previous-version", method), link("previous-version", result)]):
+            assert "same kind for this question" in capture("result", "Public opening confirmed",
+                                                           inputs=[*updated_inputs, *invalid],
+                                                           evaluation=updated_evaluation, error=True)
+        revised = capture("result", "Public opening confirmed", inputs=[*updated_inputs, link("previous-version", result)],
+                          evaluation=updated_evaluation)["local_record"]
+        second_method = capture("method", "Check admission conditions", inputs=[ask_second])["local_record"]
+        assert "same kind for this question" in capture("result", "Admission conditions",
+                                                       inputs=[ask_second, link("plan", second_method),
+                                                               link("evidence", visitor_log), link("previous-version", result)],
+                                                       evaluation=updated_evaluation, error=True)
         graph = inspect(first, view="question")
-        assert result in {row["record_id"] for row in graph["records"]}
+        assert {result, revised} <= {row["record_id"] for row in graph["records"]}
+        assert all("design" not in row and "evaluation" not in row for row in graph["records"])
+        assert "only with view=question" in inspect(first, error=True, include_workflow=True)
+        assert "boolean" in inspect(first, error=True, view="question", include_workflow="true")
+        authored = {method: design, updated_method: revised_design, result: evaluation, revised: updated_evaluation}
+
+        def verify_workflow():
+            graph = inspect(first, view="question", include_workflow=True)
+            rows = {row["record_id"]: row for row in graph["records"]}
+            assert second_method not in rows
+            assert "workflow_details_incomplete" not in graph["coverage_reasons"]
+            for identifier, workflow in authored.items():
+                assert rows[identifier]["design" if rows[identifier]["kind"] == "plan" else "evaluation"] == workflow
+            assert rows[method]["revised_by"] == [updated_method] and rows[result]["revised_by"] == [revised]
+            assert rows[result]["evaluation"]["next_check"] == "Find a contemporary visitor log."
+            assert "review" not in rows[result] and "reported_standing" not in rows[revised]
+            return rows
+
+        verify_workflow()
+        card = call(env, "show_research", binding_token=token, record_id=first, view="question")
+        assert card["structuredContent"] == graph
         snapshot = cli(lab, "snapshot", "Read the scientific workflow in Protocol")
+        study["search_head"] = snapshot
+        configure()
+        verify_workflow()
         plan = cli(lab, "show", snapshot, method)
         derivation = cli(lab, "show", snapshot, result)
         assert plan["kind"] == "plan" and plan["fields"]["design"] == design
@@ -70,7 +124,509 @@ def workflow_records():
         assert {edge["role"]: edge["target"] for edge in derivation["inputs"]} == {
             "question": first, "plan": method, "evidence": evidence,
         }
-    print("PASS: structured workflow records and cross-question rejection through MCP and Protocol.")
+        successor = cli(lab, "show", snapshot, revised)
+        assert successor["fields"]["evaluation"] == updated_evaluation
+        assert any(edge["role"] == "previous-version" and edge["target"] == result for edge in successor["inputs"])
+
+        # A peer's same-scope record is read at the approved head. Live successors and foreign records stay outside it.
+        document = root / "record.json"
+
+        def peer_plan(title, scope, fields):
+            document.write_text(json.dumps({"kind": "plan", "subject": title, "scope": scope, "fields": fields,
+                                            "inputs": [ask_first]}))
+            return cli(lab, "put", document)
+
+        foreign = peer_plan("Outside the approved scope", "foreign", {"design": design})
+        peer_design = {**design, "scope": f"Compare local holdings and {foreign}."}
+        peer = peer_plan("Alternative register study", "study", {"design": peer_design})
+        document.write_text(json.dumps({"kind": "question", "subject": "Outside the approved project scope",
+                                        "scope": "foreign", "fields": {}, "inputs": []}))
+        foreign_root = cli(lab, "put", document)
+        assert peer not in verify_workflow()
+        study["search_head"] = cli(lab, "snapshot", "Include the alternative design")
+        configure()
+        rows = verify_workflow()
+        assert foreign not in json.dumps(rows)
+        assert rows[peer]["design"]["scope"] == "Compare local holdings and [unavailable record]."
+        assert "unavailable in the approved scope" in inspect(foreign_root, view="question", include_workflow=True, error=True)
+
+        revoke = instrument_cli(root / "revoke.py", "import json, sys\nfrom pathlib import Path\n"
+            "if sys.argv[3:4] == ['show']:\n"
+            f"    config = Path({str(config)!r})\n"
+            "    settings = json.loads(config.read_text())\n"
+            "    settings['projects']['study']['search_scope'] = 'foreign'\n"
+            "    config.write_text(json.dumps(settings))\n")
+        settings["nao"] = str(revoke)
+        configure()
+        assert "changed while the query was running" in inspect(first, view="question", include_workflow=True, error=True)
+        settings["nao"] = str(NAO)
+        del study["search_head"]
+        configure()
+
+        for i in range(17):
+            capture("method", f"Other approach {i}", inputs=[ask_first], design=design)
+        bounded = inspect(first, view="question", include_workflow=True)
+        rows = {row["record_id"]: row for row in bounded["records"]}
+        assert len(rows) > 16 and bounded["limited_coverage"]
+        assert "workflow_details_incomplete" in bounded["coverage_reasons"]
+        assert rows[revised]["evaluation"] == updated_evaluation and rows[updated_method]["design"] == revised_design
+    print("PASS: structured workflows, exact visible revisions, scoped peer data and bounded question enrichment.")
+
+
+def discriminating_tests():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        lab, work, cfg = (root / name for name in ("lab", "work", "config.json"))
+        initialize(lab)
+        work.mkdir()
+        study = {"workspace": str(work), "lab": str(lab)}
+        settings = {"nao": str(NAO), "projects": {"study": study}}
+        if not NETWORK:
+            settings["network"] = {"command": str(root / "network-unavailable")}
+        cfg.write_text(json.dumps(settings), encoding="utf-8")
+        env = dict(os.environ, NAOME_CODEX_CONFIG=str(cfg), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
+        token, _ = prompt(env, work, "rivals", "research")
+
+        def capture(category, title, *, sources=(), **kw):
+            return value(env, "capture_research", binding_token=token, category=category, title=title,
+                         summary=title, sources=list(sources), **kw)
+
+        question = capture("question", "Is the margin note contemporary with the archive opening?")["local_record"]
+        second = capture("question", "Who could attend the opening?")["local_record"]
+        context = link("question", question)
+        original = capture("hypothesis", "The margin note belongs to the opening period", inputs=[context])["local_record"]
+        added = capture("hypothesis", "The margin note was added later", inputs=[context])["local_record"]
+        foreign = capture("hypothesis", "Only members could attend", inputs=[link("question", second)])["local_record"]
+        rivals = [context, link("claim", original), link("claim", added)]
+        design = {"approach": "Compare the note against dated writing from both periods.",
+                  "scope": "The original register and two independently dated samples.",
+                  "criterion": "A unique match to one period distinguishes the alternatives.",
+                  "outcome_access": "unseen"}
+        outcomes = {"early": "Matches the opening-period sample.",
+                    "late": "Matches the later sample.",
+                    "neither": "Matches neither sample."}
+        contrast = {"outcomes": outcomes, "predictions": {original: ["early"], added: ["late"]}}
+        weak = {"outcomes": outcomes, "predictions": {original: ["early", "late"], added: ["early", "late"]}}
+
+        def method(title, comparison, *, inputs=rivals, method_design=design, **kw):
+            return capture("method", title, inputs=inputs, design=method_design, contrast=comparison, **kw)
+
+        assert "at least two linked hypotheses" in method("Missing hypothesis link", contrast, inputs=rivals[:-1], error=True)
+        assert "declared outcomes" in method("Undefined prediction",
+                                             {**contrast, "predictions": {original: ["unknown"], added: ["late"]}}, error=True)
+        assert "belong to this question" in method("Unrelated hypothesis",
+                                                   {**contrast, "predictions": {original: ["early"], foreign: ["late"]}},
+                                                   inputs=[*rivals, link("claim", foreign)], error=True)
+        strong_plan = method("Compare against dated samples", contrast)["local_record"]
+        weak_plan = method("Use visual similarity without dates", weak, method_design={
+            **design, "approach": "Compare the note against undated reproductions.",
+            "criterion": "Ask whether a visual match can distinguish the alternatives without independent dates.",
+        })["local_record"]
+
+        def rows():
+            study["search_head"] = cli(lab, "snapshot", "Read the current study")
+            cfg.write_text(json.dumps(settings), encoding="utf-8")
+            report = value(env, "inspect_research", binding_token=token, record_id=question, view="question", include_workflow=True)
+            assert "contrast_check_incomplete" not in report["coverage_reasons"], report
+            assert ("workflow_analysis_unavailable" in report["coverage_reasons"]) == (not NETWORK), report
+            return {row["record_id"]: row for row in report["records"]}
+
+        def check_plans(by_id):
+            assert by_id[strong_plan]["contrast"] == contrast
+            if not NETWORK:
+                assert "discrimination" not in by_id[strong_plan]
+                return
+            assert by_id[strong_plan]["discrimination"] == {
+                "disjoint_pairs": 1, "total_pairs": 1, "max_compatible": 1,
+                "informative_outcomes": ["early", "late"], "unexplained_outcomes": ["neither"],
+            }
+            assert by_id[weak_plan]["discrimination"] == {
+                "disjoint_pairs": 0, "total_pairs": 1, "max_compatible": 2,
+                "informative_outcomes": [], "unexplained_outcomes": ["neither"],
+            }
+
+        journal = value(env, "inspect_research", binding_token=token, record_id=question, view="question", include_workflow=True)
+        assert journal["study_analysis"]["open"] == [{"code": "study_snapshot_required"}]
+        assert "discrimination" not in next(row for row in journal["records"] if row["record_id"] == strong_plan)
+        check_plans(rows())
+        early = capture("observation", "The ink matches the opening-period sample", sources=["Matched sample report"])["local_record"]
+        neither = capture("observation", "An independent review found neither match", sources=["Second sample report"])["local_record"]
+        evaluation = {"outcome": "inconclusive", "basis": "The sample comparison determines the observed category.",
+                      "limits": "Dating the letterform alone depends on the accuracy of the reference samples."}
+
+        def result(title, plan, observation, code, **kw):
+            return capture("result", title, inputs=[context, link("plan", plan), link("evidence", observation)],
+                           evaluation={**evaluation, "observed_outcome": code}, **kw)
+
+        assert "code declared by the cited plan" in result("Unplanned code", strong_plan, early, "other", error=True)
+        single = result("Early match under the dated plan", strong_plan, early, "early")["local_record"]
+        ambiguous = result("Early match under the visual plan", weak_plan, early, "early")["local_record"]
+        unexpected = result("Neither period explains the second observation", strong_plan, neither, "neither")["local_record"]
+        new_plan = capture("method", "Revised interpretation after seeing the results",
+                           inputs=[*rivals, link("previous-version", strong_plan)],
+                           design={**design, "outcome_access": "seen"}, contrast={
+                               **contrast, "predictions": {original: ["late"], added: ["early"]},
+                           })["local_record"]
+
+        def check_results(by_id):
+            check_plans(by_id)
+            assert by_id[strong_plan]["revised_by"] == [new_plan]
+            assert by_id[unexpected]["evaluation"]["outcome"] == "inconclusive"
+            if not NETWORK:
+                assert "contrast_check" not in by_id[single]
+                return
+            assert by_id[single]["contrast_check"] == {"compatible": [original], "hypotheses": 2}
+            assert by_id[ambiguous]["contrast_check"] == {"compatible": sorted((original, added)), "hypotheses": 2}
+            assert by_id[unexpected]["contrast_check"] == {"compatible": [], "hypotheses": 2}
+
+        expected_rows = rows()
+        check_results(expected_rows)
+        if NETWORK:
+            settings["network"] = {"command": str(Path(NETWORK).resolve())}
+            try:
+                actual_rows = rows()
+                check_results(actual_rows)
+                assert actual_rows == expected_rows
+            finally:
+                settings.pop("network", None)
+                cfg.write_text(json.dumps(settings), encoding="utf-8")
+        if not NETWORK:
+            unavailable = value(env, "inspect_research", binding_token=token, record_id=question, view="question",
+                                include_workflow=True, focus_result=single)
+            assert unavailable["test_selection"] == {"basis_result": single, "state": "analysis_unavailable"}
+
+        native = root / "peer.json"
+        native.write_text(json.dumps({
+            "kind": "plan", "scope": "study", "subject": "Peer plan with an unrelated hypothesis",
+            "fields": {"design": design, "contrast": {**contrast, "predictions": {original: ["early"], foreign: ["late"]}}},
+            "inputs": [*rivals, link("claim", foreign)],
+        }), encoding="utf-8")
+        peer = cli(lab, "put", native)
+        study["search_head"] = cli(lab, "snapshot", "Include the peer plan")
+        cfg.write_text(json.dumps(settings), encoding="utf-8")
+        assert "belong to this question" in result("Reject unrelated predictions", peer, early, "early", error=True)
+        graph = value(env, "inspect_research", binding_token=token, record_id=question, view="question", include_workflow=True)
+        assert "contrast_check_incomplete" in graph["coverage_reasons"]
+        forged = next(row for row in graph["records"] if row["record_id"] == peer)
+        assert "contrast" not in forged and "discrimination" not in forged
+    print("PASS: exact plan revisions and scoped observations; "
+          + ("Network calculated discrimination and compatibility." if NETWORK
+             else "local recording and readback work without Network."))
+
+
+def follow_up_selection():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        lab, work, cfg = (root / name for name in ("lab", "work", "config.json"))
+        initialize(lab)
+        work.mkdir()
+        study = {"workspace": str(work), "lab": str(lab)}
+
+        def configure():
+            cfg.write_text(json.dumps({"nao": str(NAO), "projects": {"study": study}}), encoding="utf-8")
+
+        configure()
+        env = dict(os.environ, NAOME_CODEX_CONFIG=str(cfg), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
+        token, _ = prompt(env, work, "follow-up", "research")
+
+        def capture(kind, title, *, sources=(), **kw):
+            return value(env, "capture_research", binding_token=token, category=kind, title=title, summary=title,
+                         sources=list(sources), **kw)["local_record"]
+
+        question = capture("question", "When did the register acquire its marginal note?")
+        context = link("question", question)
+        a, b, c, d = [capture("hypothesis", title, inputs=[context]) for title in
+                      ("Original entry", "Added before rebinding", "Added after rebinding", "Modern annotation")]
+        scope = "Original note and the documented history of this register."
+        design = {"approach": "Compare the note with independently dated materials.",
+                  "scope": scope, "criterion": "Compare the declared signatures.", "outcome_access": "unseen"}
+        outcomes = {"first": "Matches the first dated signature.", "middle": "Matches the middle signature.",
+                    "last": "Matches the last signature.", "other": "Matches none of the declared signatures."}
+
+        def plan(title, predictions, *, method_scope=scope):
+            return capture("method", title, inputs=[context, *(link("claim", h) for h in predictions)],
+                           design={**design, "scope": method_scope},
+                           contrast={"outcomes": outcomes, "predictions": predictions})
+
+        initial = plan("Compare dated documentary markers", {a: ["first"], b: ["middle"], c: ["middle"], d: ["last"]})
+        overall = plan("Repeat the broad dating comparison", {a: ["first"], b: ["middle"], c: ["middle"], d: ["last"]})
+        focused = {a: ["first", "middle", "last"], b: ["first"], c: ["last"], d: ["first", "middle", "last"]}
+        specific = plan("Inspect whether the note crosses the old binding edge", focused)
+        partial = plan("Compare again with the rebinding service records",
+                       {**focused, b: ["first", "middle"], c: ["middle", "last"]})
+        plan("Compare another volume", focused, method_scope="Another register in the collection.")
+        tried = plan("Prior inspection of the binding edge", focused)
+        corrected = plan("Inspect the misidentified binding edge", focused)
+        plan("Compare only candidates predating the rebinding", {a: ["first"], b: ["middle"]})
+        capture("correction", "The binding edge marks a repair unrelated to rebinding", inputs=[link("target", corrected)])
+        observation = capture("observation", "Documentary markers place the note near the rebinding",
+                              inputs=[context], sources=["Synthetic register images"])
+
+        def result(title, source, method, code, *, extra=()):
+            return capture("result", title, inputs=[context, link("plan", method), link("evidence", source), *extra],
+                           evaluation={"outcome": "inconclusive", "basis": "Compare the declared signatures.",
+                                       "limits": "Dating depends on the accuracy of the comparisons.", "observed_outcome": code})
+
+        focus = result("Result of the broad dating comparison", observation, initial, "middle")
+        result("Recorded outcome of the prior inspection", observation, tried, "first")
+        unmatched = capture("observation", "No matching signature on a separately imaged fragment", inputs=[context],
+                            sources=["Separate synthetic image"])
+        early_match = capture("observation", "A separately imaged fragment matches the first signature", inputs=[context],
+                              sources=["Other synthetic image"])
+        none = result("A fragment matches no signature", unmatched, initial, "other")
+        one = result("Only the first explanation fits a fragment", early_match, initial, "first")
+
+        def inspect(basis):
+            return value(env, "inspect_research", binding_token=token, record_id=question, view="question",
+                         include_workflow=True, focus_result=basis)
+
+        def check_rank():
+            report = inspect(focus)
+            rows = {row["record_id"]: row for row in report["records"]}
+            assert rows[overall]["discrimination"]["max_compatible"] == 2
+            assert rows[specific]["discrimination"]["max_compatible"] == 3
+            selection = report["test_selection"]
+            assert selection["basis_result"] == focus and selection["state"] == "ranked"
+            assert set(selection["remaining_hypotheses"]) == {b, c}
+            assert [(row["plan"], row["max_compatible"]) for row in selection["plans"]] == [(specific, 1), (partial, 2)]
+
+        assert inspect(focus)["test_selection"]["state"] == "study_snapshot_required"
+        study["search_head"] = cli(lab, "snapshot", "Before correcting the dated signature")
+        configure()
+        check_rank()
+        assert inspect(none)["test_selection"]["state"] == "no_compatible_hypothesis"
+        assert inspect(one)["test_selection"]["remaining_hypotheses"] == [a]
+        assert inspect(observation)["test_selection"]["state"] == "basis_unavailable"
+        assert "include_workflow=true" in value(env, "inspect_research", binding_token=token, record_id=question,
+                                                view="question", focus_result=focus, error=True)
+
+        before = study["search_head"]
+        capture("correction", "The image was assigned to the wrong register", inputs=[link("target", observation)])
+        study["search_head"] = cli(lab, "snapshot", "After correcting the dated signature")
+        configure()
+        assert inspect(focus)["test_selection"] == {"basis_result": focus, "state": "basis_needs_review"}
+        study["search_head"] = before
+        configure()
+        check_rank()
+        study["search_head"] = cli(lab, "snapshot", "After correcting the dated signature")
+        configure()
+        assert inspect(focus)["test_selection"]["state"] == "basis_needs_review"
+        del study["search_head"]
+        configure()
+        corrected_source = capture("observation", "The replacement photograph identifies the original register",
+                                   inputs=[context], sources=["Verified synthetic register image"])
+        revision = result("Revised dating comparison", corrected_source, initial, "middle",
+                          extra=[link("previous-version", focus)])
+        study["search_head"] = cli(lab, "snapshot", "After revising the evaluation")
+        configure()
+        assert inspect(focus)["test_selection"]["state"] == "basis_revised"
+        assert inspect(revision)["test_selection"]["plans"][0]["plan"] == specific
+        conflicting = result("Conflicting coding of the same corrected photograph", corrected_source, initial, "first")
+        study["search_head"] = cli(lab, "snapshot", "After adding the conflicting evaluation")
+        configure()
+        assert inspect(revision)["test_selection"] == {
+            "basis_result": revision, "state": "basis_contested", "conflicting_results": [conflicting],
+        }
+    print("PASS: follow-up plans rerank after evidence, with scope, correction and revision guards.")
+
+
+def joint_follow_up_selection():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        lab, work, cfg = (root / name for name in ("lab", "work", "config.json"))
+        initialize(lab)
+        work.mkdir()
+        study = {"workspace": str(work), "lab": str(lab)}
+
+        def configure():
+            cfg.write_text(json.dumps({"nao": str(NAO), "projects": {"study": study}}), encoding="utf-8")
+
+        configure()
+        env = dict(os.environ, NAOME_CODEX_CONFIG=str(cfg), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
+        token, _ = prompt(env, work, "joint-results", "research")
+
+        def capture(kind, title, *, sources=(), **kw):
+            return value(env, "capture_research", binding_token=token, category=kind, title=title, summary=title,
+                         sources=list(sources), **kw)["local_record"]
+
+        question = capture("question", "Which proposed explanation accounts for the warm room?")
+        context = link("question", question)
+        sunlight, computer, heating, gauge = [capture("hypothesis", title, inputs=[context]) for title in
+                                               ("Sunlight", "Computer heat", "Heating", "Faulty thermometer")]
+        hypotheses = (sunlight, computer, heating, gauge)
+        scope = "This room and the declared test conditions over the same afternoon."
+        design = {"approach": "Compare the readings under controlled conditions.",
+                  "scope": scope, "criterion": "The readings meet the declared temperature criterion.", "outcome_access": "unseen"}
+        outcomes = {"warm": "The recorded temperature is above the declared threshold.",
+                    "cool": "The recorded temperature is at or below the threshold."}
+
+        def plan(title, predicts_warm, *, candidates=hypotheses, method_scope=scope):
+            return capture("method", title, inputs=[context, *(link("claim", h) for h in candidates)],
+                           design={**design, "scope": method_scope},
+                           contrast={"outcomes": outcomes,
+                                     "predictions": {h: ["warm" if h in predicts_warm else "cool"] for h in candidates}})
+
+        def result(title, expects, **kw):
+            method = plan(title, expects, **kw)
+            source = capture("observation", f"Observed warmth for {title.lower()}", inputs=[context],
+                             sources=[f"Synthetic same-room trial for {title.lower()}"])
+            finding = capture("result", f"Evaluation of {title.lower()}",
+                              inputs=[context, link("plan", method), link("evidence", source)],
+                              evaluation={"outcome": "inconclusive", "basis": "The recorded temperature was above the threshold.",
+                                          "limits": "The comparison assumes one of the proposed explanations.",
+                                          "observed_outcome": "warm"})
+            return finding, source
+
+        first, _ = result("Reading with comparison thermometer", {sunlight, computer, heating})
+        second, source = result("Reading with the shade closed", {computer, heating, gauge})
+        third, _ = result("Reading after devices and radiators are isolated", {sunlight, gauge})
+        redundant, _ = result("Reading with all conditions unchanged", set(hypotheses))
+        fourth, _ = result("Reading after the computer is switched off", {heating, gauge})
+        focused = plan("Isolate the heating circuit while the computer runs", {computer, sunlight, gauge})
+
+        def selection(**options):
+            return value(env, "inspect_research", binding_token=token, record_id=question, view="question",
+                         include_workflow=True, **options)["test_selection"]
+
+        def jointly(*identifiers):
+            return selection(focus_results=list(identifiers))
+
+        def check_joint():
+            assert len(selection(focus_result=first)["remaining_hypotheses"]) == 3
+            assert len(selection(focus_result=second)["remaining_hypotheses"]) == 3
+            combined = jointly(first, second)
+            assert jointly(second, first) == combined
+            assert combined["state"] == "ranked" and set(combined["remaining_hypotheses"]) == {computer, heating}
+            assert combined["excluded_by"] == {sunlight: [second], gauge: [first]}
+            assert combined["plans"][0]["plan"] == focused and combined["plans"][0]["max_compatible"] == 1
+            assert jointly(first, fourth)["remaining_hypotheses"] == [heating]
+            for a, b in ((first, second), (first, third), (second, third)):
+                assert jointly(a, b)["remaining_hypotheses"]
+            conflict = jointly(first, second, third, redundant)
+            assert conflict["state"] == "no_jointly_compatible_hypothesis" and conflict["remaining_hypotheses"] == []
+            assert set(conflict["conflicting_subset"]) == {first, second, third}
+            assert "plans" not in conflict
+
+        before = cli(lab, "snapshot", "Before replacing the observation")
+        study["search_head"] = before
+        configure()
+        check_joint()
+        capture("correction", "The shade was left partly open", inputs=[link("target", source)])
+        study["search_head"] = cli(lab, "snapshot", "After correcting the observation")
+        configure()
+        assert jointly(first, second)["blocked_results"] == {second: {"state": "basis_needs_review"}}
+        study["search_head"] = before
+        configure()
+        check_joint()
+        del study["search_head"]
+        configure()
+
+        other_scope, _ = result("Reading from the neighbouring room", {computer, heating}, method_scope="Another room.")
+        other_set, _ = result("Reading under a narrower explanation set", {heating}, candidates=(computer, heating))
+        study["search_head"] = cli(lab, "snapshot", "With the alternatives for different scopes")
+        configure()
+        assert jointly(first, other_scope)["state"] == "incomparable_results"
+        assert jointly(first, other_set)["state"] == "incomparable_results"
+        assert "distinct result IDs" in value(env, "inspect_research", binding_token=token, record_id=question,
+                                             view="question", include_workflow=True, focus_results=[first, first], error=True)
+    print("PASS: combined observations change follow-up selection, with a smallest conflict and bounded evidence checks.")
+
+
+def shared_source_lineage():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        lab, work, cfg = (root / name for name in ("lab", "work", "config.json"))
+        initialize(lab)
+        work.mkdir()
+        study = {"workspace": str(work), "lab": str(lab)}
+
+        def configure():
+            cfg.write_text(json.dumps({"nao": str(NAO), "projects": {"study": study}}), encoding="utf-8")
+
+        configure()
+        env = dict(os.environ, NAOME_CODEX_CONFIG=str(cfg), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
+        token, _ = prompt(env, work, "lineage", "research")
+
+        def record(category, title, *, sources=(), **kw):
+            return value(env, "capture_research", binding_token=token, category=category, title=title,
+                         summary=title, sources=list(sources), **kw)["local_record"]
+
+        question = record("question", "Did the archive's later opening improve public access?")
+        context = link("question", question)
+        plan = record("method", "Compare the declared evidence", inputs=[context])
+        alternative = record("method", "Read the evidence as a historical account", inputs=[context])
+        source = record("observation", "Attendance register", sources=["Original register"])
+        manual = record("observation", "Shared reference for terminology", sources=["Editorial glossary"])
+        independent = record("observation", "Separately collected interview notes", sources=["New interviews"])
+        followup = record("observation", "Attendance from a separate sample", sources=["Separately sampled register"])
+        left = record("observation", "First register extract", inputs=[link("source-input", source, coverage={
+            "profile": "table-rows", "selector": {"ranges": [[0, 3]]},
+        })])
+        right = record("observation", "Second register extract", inputs=[link("source-input", source, coverage={
+            "profile": "table-rows", "selector": {"ranges": [[3, 5]]},
+        })])
+        evaluation = {"outcome": "descriptive", "basis": "The material concerns use of the archive.",
+                      "limits": "The finding applies to the evidence named in the analysis."}
+
+        def result(title, evidence, *, method=plan, extra=()):
+            return record("result", title, inputs=[context, link("plan", method), link("evidence", evidence),
+                                                   link("references", manual), *extra], evaluation=evaluation)
+
+        a = result("Finding from the first extract", left)
+        b = result("Finding from the second extract", right, method=alternative)
+        c = result("Finding from independently collected notes", independent)
+        prior = result("Earlier finding from the same register", source)
+
+        def graph(include_workflow=True):
+            return value(env, "inspect_research", binding_token=token, record_id=question, view="question",
+                         include_workflow=include_workflow)
+
+        def shared(report):
+            return {source: set(group["evaluations"]) for group in report.get("shared_evidence", [])
+                    for source in group["evidence"]}
+
+        assert graph()["study_analysis"]["status"] == "needs_evidence"
+        before = cli(lab, "snapshot", "Before the new analysis")
+        study["search_head"] = before
+        configure()
+        assert shared(graph()) == {source: {a, b, prior}}
+        assert "shared_evidence" not in graph(False)
+        successor = result("Revised finding using a different sample", followup, extra=[link("previous-version", prior)])
+        study["search_head"] = cli(lab, "snapshot", "With the new analysis")
+        configure()
+        current = graph()
+        assert shared(current) == {source: {a, b}}
+        assert {c, successor} <= {row["record_id"] for row in current["records"]}
+        study["search_head"] = before
+        configure()
+        assert shared(graph()) == {source: {a, b, prior}}
+
+        path = root / "native.json"
+
+        def put(kind, title, scope="study", fields=None, inputs=()):
+            path.write_text(json.dumps({"kind": kind, "subject": title, "scope": scope, "fields": fields or {},
+                                        "inputs": inputs}), encoding="utf-8")
+            return cli(lab, "put", path)
+
+        manuscript = put("occurrence", "Original manuscript")
+        copy_1 = put("derivation", "First transcription", inputs=[link("manuscript", manuscript)])
+        copy_2 = put("derivation", "Second transcription", inputs=[link("manuscript", manuscript)])
+        hidden = put("occurrence", "Inaccessible folio", scope="outside")
+
+        def peer_result(title, evidence):
+            return put("derivation", title, fields={"evaluation": evaluation},
+                       inputs=[context, link("plan", plan), link("evidence", evidence)])
+
+        peer_a = peer_result("Assessment of the first transcription", copy_1)
+        peer_b = peer_result("Assessment of the second transcription", copy_2)
+        peer_result("Assessment using restricted material", hidden)
+        study["search_head"] = cli(lab, "snapshot", "After the new and external analyses")
+        configure()
+        pinned = graph()
+        assert shared(pinned) == {source: {a, b}, manuscript: {peer_a, peer_b}}, pinned
+        assert "shared_evidence_incomplete" in pinned["coverage_reasons"]
+        assert pinned["limited_coverage"] and hidden not in json.dumps(pinned)
+    print("PASS: common recorded sources across distinct analyses, audit history, and scoped coverage.")
 
 
 def pinned_input_scope():
@@ -192,14 +748,14 @@ def main():
         old_head = cli(lab, "snapshot", "Before correction")
         notice = record("correction", "Samples in the first interval were transcribed incorrectly",
                         inputs=[link("source-version", source), link("evidence", verification)], coverage=span(11, 13))
-        generic = record("correction", "Clarify the earlier wording", linked_records=[claim], sources=["Review note"])
+        generic = record("correction", "Clarify the earlier wording", inputs=[link("target", claim)], sources=["Review note"])
         live = inspect(measured)
         assert live["measurement"] == reading and live["dependents"][0]["record_id"] == claim
         assert inspect(claim)["review"]["state"] == "needs_review"
         assert notice in inspect(claim)["review"]["notices"]
         assert inspect(notice)["coverage"] == span(11, 13)
         assert inspect(generic)["inputs"] == [link("target", claim)]
-        recent = call(env, "list_recent_research", binding_token=token, limit=10)
+        recent = call(env, "show_research", binding_token=token, limit=10)
         measurement_card = recent["_meta"]["naome/research-details"][measured]
         assert measurement_card["measurement"] == reading
         assert measurement_card["measurement_display"] == {"positions": ["-1", "12"], "unit": "um"}
@@ -207,9 +763,12 @@ def main():
         foreign_token, _ = prompt(env, other, "foreign-chat", "one")
         foreign = value(env, "capture_research", binding_token=foreign_token, category="question",
                         title="Foreign question", summary="Private study", sources=[])["local_record"]
+        assert "readable record" in value(env, "capture_research", error=True, binding_token=foreign_token,
+                                          category="hypothesis", title="Cross-project reference", summary="Private finding",
+                                          sources=[], inputs=[link("references", q)])
         foreign_ref = value(env, "capture_research", binding_token=foreign_token, category="hypothesis",
-                            title="Foreign result about a public question", summary="Private finding",
-                            sources=[], linked_records=[q])["local_record"]
+                            title="Foreign result", summary="Private finding",
+                            sources=[], inputs=[link("references", foreign)])["local_record"]
         assert foreign_ref
         local = inspect(q, "question")
         assert local["source"] == "codex_archive_receipts" and "head" not in local
@@ -395,3 +954,10 @@ if __name__ == "__main__":
     predecessor_tasks()
     pinned_input_scope()
     workflow_records()
+    discriminating_tests()
+    if NETWORK:
+        follow_up_selection()
+        joint_follow_up_selection()
+        shared_source_lineage()
+    else:
+        print("Set NAOME_CODEX_NETWORK to the Network executable for the shared analysis tests.")

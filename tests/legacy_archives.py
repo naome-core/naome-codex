@@ -54,14 +54,14 @@ def main():
         token, context = prompt(env, workspace, "legacy-beta", "upgraded")
         assert "Unsupported archive layout" in context
         for name, data in fixtures.items():
-            message = value(env, "search_research", error=True, binding_token=token, lab=name, query=data["record"])
+            message = value(env, "lookup_research", error=True, binding_token=token, lab=name, query=data["record"])
             assert "Unsupported archive layout" in message and "new lab directory" in message
         alpha = fixtures["alpha"]
-        recent = call(env, "list_recent_research", binding_token=token, lab="alpha")
+        recent = call(env, "show_research", binding_token=token, lab="alpha")
         assert recent["structuredContent"]["records"][0]["record_id"] == alpha["record"]
         details = recent["_meta"]["naome/research-details"][alpha["record"]]
         assert details["summary"] == alpha["document"]["fields"]["summary"]
-        assert value(env, "list_recent_research", binding_token=token, lab="beta")["records"] == []
+        assert value(env, "lookup_research", binding_token=token, lab="beta")["records"] == []
 
         current = root / "current"
         initialize(current)
@@ -77,13 +77,13 @@ def main():
         retried = value(env, "retry_research_delivery", binding_token=token)
         assert retried["pending_local"] == 0 and retried["chat_pending_local"] == 1
         assert "Unsupported archive layout" in retried["local_retry"]
-        assert value(env, "list_recent_research", binding_token=token)["records"] == []
+        assert value(env, "lookup_research", binding_token=token)["records"] == []
 
         # A pinned lab must use its own binary for status, delivery and search.
         settings["nao"] = str(root / "unavailable-global-cli")
         config.write_text(json.dumps(settings))
         assert value(env, "create_project", project="fixture")["lab"]["directory"] == str(current)
-        receipt = value(env, "record_research", binding_token=token, category="question", title="New evidence",
+        receipt = value(env, "capture_research", binding_token=token, category="question", title="New evidence", detail="full",
                         summary="Can the new archive accept evidence?", sources=[])
         assert receipt["lab"] == "current"
         identifier = receipt["local_record"]

@@ -110,6 +110,7 @@ jobs:
           python tests/plugin_launch.py
           python tests/integration.py
           python tests/research_graph.py
+          python tests/network_contract.py
           python tests/measurement_review.py
           python tests/correction_review.py
           python tests/archive_search.py
