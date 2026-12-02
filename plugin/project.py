@@ -9,7 +9,8 @@ import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 
-from bridge import Bridge, DeliveryError, archive_file, git_common_dir
+from bridge import Bridge, git_common_dir
+from protocol_cli import DeliveryError, archive_file
 from local_paths import DATA_DIR
 
 PROJECT = r"[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?"
@@ -19,14 +20,11 @@ DEFAULT_ARCHIVE_ROOT = DATA_DIR / "Archives"
 
 def create_project(bridge, arguments):
     name = arguments.get("project")
-    if not isinstance(name, str) or not re.fullmatch(PROJECT, name) or set(arguments) - {"project", "mode"}:
+    if not isinstance(name, str) or not re.fullmatch(PROJECT, name) or set(arguments) != {"project"}:
         raise ValueError("Provide a project name of 1–48 lowercase letters, digits, or internal hyphens.")
     if os.name == "nt" and name in {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
                                       *(f"lpt{i}" for i in range(1, 10))}:
         raise ValueError("Choose a project name other than a reserved Windows device name.")
-    if arguments.get("mode", "local") != "local":
-        raise ValueError("Naome Codex creates local archive projects.")
-
     path = bridge.config_path
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.with_name("provisioning.lock").open("a") as lock:
@@ -52,8 +50,7 @@ def create_project(bridge, arguments):
             lab = project["lab"]
             created = True
         else:
-            # Earlier managed projects stored their mode instead of a managed flag.
-            if project.get("managed") is not True and project.get("mode") not in {"local", "network"}:
+            if project.get("managed") is not True:
                 raise ValueError(f"Project {name} already exists with a different setup.")
             labs, default = bridge.project_labs(project.get("archive_scope", name))
             if default is None:
@@ -72,7 +69,7 @@ def create_project(bridge, arguments):
 def initialize_project(bridge, name):
     settings = bridge.config.get("provisioning", {})
     workspace_root = Path(settings.get("workspace_root", DEFAULT_WORKSPACE_ROOT))
-    archive_root = Path(settings.get("archive_root", settings.get("node_root", DEFAULT_ARCHIVE_ROOT)))
+    archive_root = Path(settings.get("archive_root", DEFAULT_ARCHIVE_ROOT))
     if not workspace_root.is_absolute() or not archive_root.is_absolute():
         raise ValueError("Naome provisioning roots must be absolute paths.")
     workspace, lab = workspace_root.resolve() / name, archive_root.resolve() / name

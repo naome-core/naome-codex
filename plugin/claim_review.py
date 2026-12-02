@@ -1,10 +1,12 @@
-"""Check confirmed measurements against local evidence and the approved archive inventory."""
+"""Check research evidence against local corrections and the approved archive inventory."""
 
 import json
 import time
 from collections import defaultdict
 
-from evidence import ID, coverage, evaluate_assertion, reading_value
+from evidence import ID, reading_value, scalar_agrees
+from native_checks import NativeChecks
+from protocol_cli import DeliveryError
 
 LIMIT = 128
 DEPENDENCIES = ("reading", "source-input", "occurrence", "evidence", "references", "payload")
@@ -53,28 +55,13 @@ def dependent_claims(db, binding, roots, include_external):
     return [row[0] for row in rows]
 
 
-def overlaps(used, changed):
-    """Unknown or incompatible selectors require review. Exclude only proven disjoint extents."""
-    if not used or not changed or used.get("profile") != changed.get("profile"):
-        return True
-    a, b = used["selector"], changed["selector"]
-    if used["profile"] == "instrument-time":
-        if a["time_basis"] != b["time_basis"]:
-            return True
-        return a["mode"] == b["mode"] and a["start"] < b["end"] and b["start"] < a["end"]
-    if used["profile"] == "table-rows":
-        if a.get("columns") and b.get("columns") and set(a["columns"]).isdisjoint(b["columns"]):
-            return False
-        return any(x < v and u < y for x, y in a["ranges"] for u, v in b["ranges"])
-    return True
-
-
 class ReviewGraph:
-    def __init__(self, db, binding, snapshot, historical=False):
+    def __init__(self, db, binding, snapshot, checks, historical=False):
         self.db = db
         self.binding = binding
         self.snapshot = snapshot
         self.historical = historical
+        self.checks = checks
         self.documents = {}
 
     def document(self, identifier):
@@ -85,7 +72,7 @@ class ReviewGraph:
             self.documents[identifier] = doc
         return self.documents[identifier]
 
-    def notices(self, root):
+    def trace(self, root):
         # Keep the selector of each use. One overlapping path is enough to require review.
         pending, seen, uses = [root], set(), defaultdict(list)
         limited = False
@@ -102,19 +89,17 @@ class ReviewGraph:
                 if edge["role"] not in DEPENDENCIES:
                     continue
                 target = edge["target"]
-                extent = None
-                if edge["role"] == "source-input" and edge.get("qualifier"):
-                    try:
-                        extent = coverage(json.loads(edge["qualifier"]))
-                    except (TypeError, ValueError):
-                        pass
-                uses[target].append(extent)
+                qualifier = edge.get("qualifier") if edge["role"] == "source-input" else None
+                uses[target].append(qualifier)
                 # Captured payload descriptors terminate acquisition at the verified bytes.
                 # Keep the descriptor in uses so a notice against it still reaches the claim.
                 if edge["role"] != "payload" and target.startswith("1:0:") and target not in seen:
                     pending.append(target)
+        return seen, uses, limited or bool(set(pending) - seen)
+
+    def notices(self, root):
+        seen, uses, limited = self.trace(root)
         targets = seen | uses.keys()
-        limited |= bool(set(pending) - seen)
         candidates = set()
         if not self.historical:
             # Bound the SQL parameter list even for a single external document with many inputs.
@@ -148,20 +133,24 @@ class ReviewGraph:
             elif original and original[0] in targets:
                 target = original[0]
                 changed = doc["fields"].get("coverage")
-                if changed:
-                    try:
-                        changed = coverage(changed)
-                    except (ValueError, TypeError):
-                        changed = None
-                if target == root or any(overlaps(extent, changed) for extent in uses[target]):
+                if target == root:
+                    notices[identifier] = doc
+                    continue
+                try:
+                    applies = self.checks.correction_may_apply(changed, uses[target])
+                except DeliveryError:
+                    self.checks.retry = True
+                    limited = applies = True
+                if applies:
                     notices[identifier] = doc
             elif identifier in native and not linked(doc, "replacement-reading"):
                 notices[identifier] = doc
         return notices, limited
 
 
-def review(db, binding, claim, document, snapshot=None, *, historical=False):
-    graph = ReviewGraph(db, binding, snapshot, historical)
+def review(bridge, db, binding, claim, document, snapshot=None, *, historical=False, checks=None, deposit=False):
+    checks = checks if checks is not None else NativeChecks(bridge, binding)
+    graph = ReviewGraph(db, binding, snapshot, checks, historical)
     notices, limited = graph.notices(claim)
     result = {"state": "needs_review" if notices else "no_known_correction",
               "notices": sorted(notices), "limited_coverage": limited,
@@ -214,20 +203,37 @@ def review(db, binding, claim, document, snapshot=None, *, historical=False):
     if not observed:
         result.update(limited_coverage=True, state="needs_review")
         return result
-    try:
-        agrees = evaluate_assertion(assertion, reading_value(observed))
-    except (KeyError, TypeError, ValueError):
-        # Native archives can contain claim and measurement profiles outside the plugin's arithmetic profiles.
-        result.update(limited_coverage=True, state="needs_review" if history else "incomplete")
-        return result
-    result.update(state="supported_by_reading" if agrees else "refuted_by_reading", reading=reading)
-    if not historical:
+    saved = None
+    paired = "difference_above" in assertion
+    if paired and not historical:
         saved = db.execute("SELECT receipt,horizon,standing FROM native_review WHERE project=? AND lab=? AND claim=? "
                            "AND reading=? AND notice=?", (binding["project"], binding["lab"], claim, reading,
                                                         history[-1] if history else "")).fetchone()
-        if saved:
-            result["assessment"] = dict(saved)
-    return result
+    try:
+        measured = reading_value(observed)
+        if paired:
+            checks.require_paired(assertion, measured)
+            if saved:
+                result["assessment"] = dict(saved)
+                standing = saved["standing"]
+                if standing not in ("supported", "refuted"):
+                    raise ValueError("The recorded assessment is unresolved.")
+                agrees = standing == "supported"
+            elif deposit:
+                return {**result, "reading": reading}
+            else:
+                agrees = checks.difference(assertion, measured)
+        else:
+            agrees = scalar_agrees(assertion, measured)
+    except DeliveryError:
+        checks.retry = True
+        result.update(limited_coverage=True, state="needs_review" if history else "incomplete")
+        return result
+    except (KeyError, TypeError, ValueError):
+        # Other measurement profiles can be present in approved Protocol archives.
+        result.update(limited_coverage=True, state="needs_review" if history else "incomplete")
+        return result
+    return {**result, "state": "supported_by_reading" if agrees else "refuted_by_reading", "reading": reading}
 
 
 def validate_replacement(old, new):
@@ -237,18 +243,21 @@ def validate_replacement(old, new):
         raise ValueError("The replacement must measure the same quantity, unit and instrument coordinates.")
 
 
-def assess(bridge, binding, claim, *, replay_existing=False):
+def assess(bridge, binding, claim, *, replay_existing=False, deadline=None):
     """Deposit and replay a bounded recorded-difference assessment, retaining the original receipt."""
     lab = bridge.configured_lab(binding)
     if not lab:
         raise ValueError("The selected lab is unavailable.")
+    checks = NativeChecks(bridge, binding, deadline)
     with bridge.open() as db:
         db.execute("BEGIN")
         document = document_at(db, binding, claim)
         if not document or document["kind"] != "claim":
             raise ValueError("A confirmed claim in the selected lab is required.")
-        snapshot = bridge.review_snapshot(binding)
-        result = review(db, binding, claim, document, snapshot)
+        snapshot = bridge.pinned_evidence(binding)
+        result = review(bridge, db, binding, claim, document, snapshot, checks=checks, deposit=True)
+        if checks.retry:
+            raise DeliveryError("A local Protocol check is waiting for retry.")
         if "difference_above" not in document["fields"].get("assertion", {}) or "reading" not in result:
             return result
         steps = [(initial_readings(document)[0], "")]
@@ -260,7 +269,10 @@ def assess(bridge, binding, claim, *, replay_existing=False):
                                 (binding["project"], binding["lab"], claim)))
 
     def call(*args, **kwargs):
-        return bridge.call(lab["path"], *args, executable=lab["nao"], timeout=8, **kwargs)
+        remaining = deadline - time.monotonic() if deadline is not None else 8
+        if remaining <= 0:
+            raise DeliveryError("The local Protocol assessment reached its time limit.")
+        return bridge.call(lab["path"], *args, executable=lab["nao"], timeout=min(remaining, 8), **kwargs)
 
     if "assessment" in result:
         if replay_existing:
@@ -294,7 +306,10 @@ def assess(bridge, binding, claim, *, replay_existing=False):
         previous = [receipt]
     with bridge.open() as db:
         db.execute("BEGIN")
-        return review(db, binding, claim, document, snapshot)
+        result = review(bridge, db, binding, claim, document, snapshot, checks=checks)
+        if checks.retry:
+            raise DeliveryError("A local Protocol check is waiting for retry.")
+        return result
 
 
 def correction_candidates(db, binding, identifier, snapshot):
@@ -312,16 +327,17 @@ def correction_candidates(db, binding, identifier, snapshot):
 
 
 def live_impact(bridge, binding, identifier):
-    snapshot = bridge.review_snapshot(binding)
+    snapshot = bridge.pinned_evidence(binding)
     if snapshot:
         snapshot.load_notices()
     with bridge.open() as db:
         db.execute("BEGIN")
         candidates = correction_candidates(db, binding, identifier, snapshot)
         claims = []
+        checks = NativeChecks(bridge, binding)
         limited = len(candidates) > LIMIT or bool(snapshot and snapshot.limited)
         for claim in candidates[:LIMIT]:
-            status = review(db, binding, claim, document_at(db, binding, claim), snapshot)
+            status = review(bridge, db, binding, claim, document_at(db, binding, claim), snapshot, checks=checks)
             limited |= status["limited_coverage"]
             if identifier in status["notices"]:
                 claims.append(claim)
@@ -331,7 +347,7 @@ def live_impact(bridge, binding, identifier):
 
 def review_correction(bridge, binding, notice, deadline=None):
     session = binding["session"]
-    snapshot = bridge.review_snapshot(binding)
+    snapshot = bridge.pinned_evidence(binding)
     if snapshot:
         snapshot.load_notices()
     with bridge.open() as db:
@@ -352,7 +368,7 @@ def review_correction(bridge, binding, notice, deadline=None):
         if deadline is not None and time.monotonic() >= deadline:
             limited = True
             break
-        status = bridge.finish_review(binding, claim, "claim")["review"]
+        status = bridge.finish_review(binding, claim, "claim", deadline)["review"]
         limited |= status["limited_coverage"]
         if notice in status["notices"]:
             affected.append({"record_id": claim, **status})

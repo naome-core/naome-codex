@@ -20,7 +20,7 @@ def main():
         env = dict(os.environ, NAOME_CODEX_CONFIG=str(config), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
 
         assert "project name" in value(env, "create_project", error=True, project="../outside")
-        assert "local archive projects" in value(env, "create_project", error=True, project="remote", mode="network")
+        assert "project name" in value(env, "create_project", error=True, project="remote", mode="network")
         assert not workspaces.exists() and not archives.exists()
         assert "already exists" in value(env, "create_project", error=True, project="existing")
 
@@ -32,7 +32,7 @@ def main():
         assert not (lab / "node.json").exists() and not (lab / "identity.key").exists()
         assert value(env, "create_project", project="calibration-study") == {**project, "created": False}
         token, _ = prompt(env, workspace, "calibration-chat", "one")
-        saved = value(env, "record_research", binding_token=token, category="hypothesis",
+        saved = value(env, "capture_research", binding_token=token, category="hypothesis",
                       title="Local evidence", summary="The archive is available.", sources=[])
         identifier = saved["local_record"]
         assert identifier and saved["pending_local"] == 0

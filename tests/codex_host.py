@@ -57,6 +57,19 @@ def verify(codex, work):
             assert server["pluginId"] == PLUGIN and server["serverInfo"]["version"] == version, server
             tools = server["tools"]
             assert {"create_project", "lookup_research", "capture_research", "show_research"} <= set(tools), server
+            capture_tool = tools["capture_research"]
+            assert "local NAOME Protocol archive" in capture_tool["description"]
+            assert capture_tool["annotations"] == {
+                "readOnlyHint": False, "openWorldHint": False, "title": "Capture Local Research", "destructiveHint": False,
+            }
+            capture = capture_tool["inputSchema"]["properties"]
+            artifact = capture["artifact_file"]
+            assert set(artifact["required"]) == {"file", "media_type"}
+            assert set(capture["contrast"]["required"]) == {"outcomes", "predictions"}
+            assert "observed_outcome" in capture["evaluation"]["properties"]
+            inspection = tools["inspect_research"]["inputSchema"]["properties"]
+            assert {"focus_result", "focus_results"} <= inspection.keys()
+            assert (package / "skills/naome-lab-research/references/writing.md").is_file()
             assert "resourceUri" in tools["show_research"]["_meta"]["ui"], tools["show_research"]
             assert all("ui" not in tool.get("_meta", {}) for name, tool in tools.items() if name != "show_research"), tools
             print(f"PASS: Codex installed v{version}, selected {len(actual)} hooks and discovered "

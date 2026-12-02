@@ -1,6 +1,6 @@
 {
-  "protocol_version": "0.1.11",
-  "macos_arm64_sha256": "f572e5e5ceee65671346cb06a54b9d81fb2c2c99641fd826c87735d0c5f054a2",
-  "windows_x64_sha256": "daf9360c0ca2342e501f04b6aadfb38e7501ba64b8d399bcc18a33d0e10e0b19",
-  "linux_x64_sha256": "37858c7c268ca81ae3536b950818e55e759b33a38bd179863b658ae35f42e5f2"
+  "protocol_version": "0.1.12",
+  "macos_arm64_sha256": "c45e1fef3bed63231bde6f3f0e8dafc705235add534d6db4d35a1a52e0d81ef3",
+  "windows_x64_sha256": "fa462469f6d612f7b55db489c6ca50d073b0f5c73bc0a8e298bf99646b09fa69",
+  "linux_x64_sha256": "e647b21a1a54f6e041fdc18cf7bf17f05263d38fbc71b24626de777513e3dc78"
 }

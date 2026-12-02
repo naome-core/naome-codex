@@ -19,11 +19,18 @@ def recent_view(receipt):
 
 
 def search_view(report):
-    result = select(report, "project", "lab", "head", "scope", "mode", "coverage")
+    result = select(report, "project", "lab", "head", "scope", "source", "mode", "coverage", "fallback_reason")
     if report["coverage"] != "complete":
         result.update(select(report, "index_complete", "semantic_index_complete", "limited_coverage",
                              "vector_budget_exhausted", "query_limited"))
     result["hits"] = [select(hit, "record_id", "kind", "subject", "snippet", "exact_id") for hit in report["hits"]]
+    return result
+
+
+def question_card_view(report):
+    result = select(report, "record_id", "view", "project", "lab", "source", "scope", "head",
+                    "limited_coverage", "coverage_reasons")
+    result["title"] = report["records"][0]["title"]
     return result
 
 
@@ -33,6 +40,7 @@ def record_view(record):
                     "limited_coverage", "measurement", "coverage", "review")
     result.update(select(fields, "category", "statement", "execution_status", "exit_code", "isError",
                          "hook_event", "unmatched_tool_starts", "tool_name", "tool_call_id", "context_basis", "acquisition", "artifact", "sources"))
+    result.update(select(fields, "design", "evaluation"))
     if "statement" not in result and fields.get("summary"):
         result["summary"] = summary_preview(fields["summary"])
     if record.get("inputs"):
