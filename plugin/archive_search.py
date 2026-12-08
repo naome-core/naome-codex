@@ -12,6 +12,7 @@ from operator import itemgetter
 from pathlib import Path
 from threading import Thread
 
+from agent_view import finding_view
 from bridge import Bridge, encode
 from evidence import ID
 from journal import CONFIRMED_RESEARCH
@@ -172,10 +173,16 @@ class SearchSession:
                     raise SearchModelUnavailable()
                 raise DeliveryError("NAOME could not search the approved snapshot with the selected local runtime.")
             report = response["ok"]
-            if (not isinstance(report, dict) or report.get("head") != head or report.get("mode") != mode
-                    or not isinstance(report.get("hits"), list) or len(report["hits"]) > limit
-                    or any(key not in report for key in COVERAGE)):
+            if (not isinstance(report, dict) or report.get("head") != head
+                    or not isinstance(report.get("hits"), list) or len(report["hits"]) > limit):
                 raise ValueError("Unexpected native search report.")
+            if report.get("mode") == "exact_id":
+                if (not ID.fullmatch(query) or len(report["hits"]) > 1
+                        or any(not isinstance(hit, dict) or hit.get("id") != query or hit.get("exact_id") is not True
+                               for hit in report["hits"])):
+                    raise ValueError("Unexpected exact ID search result.")
+            elif report.get("mode") != mode or any(key not in report for key in COVERAGE):
+                raise ValueError("Unexpected native ranking report.")
             return report
         except TimeoutError as error:
             self.close()
@@ -227,7 +234,7 @@ def ranked_receipts(rows, phrase, terms):
 def receipt_hits(bridge, binding, query, exact, limit):
     select = (
         "SELECT e.record, e.captured_at, json_extract(e.document,'$.kind') AS kind, "
-        "json_extract(e.document,'$.subject') AS subject, json_extract(e.document,'$.fields.summary') AS summary"
+        "json_extract(e.document,'$.subject') AS subject, json_extract(e.document,'$.fields.summary') AS summary, e.document"
     )
     params = (binding["project"], binding["lab"])
     with bridge.open() as db:
@@ -243,11 +250,12 @@ def receipt_hits(bridge, binding, query, exact, limit):
             if rows is None:
                 rows = db.execute(select + CONFIRMED_RESEARCH + " GROUP BY e.record", params)
             matches = [row for _, row in nlargest(limit, ranked_receipts(rows, phrase, terms), key=itemgetter(0))]
-    return [{"record_id": row["record"], "kind": row["kind"], "subject": row["subject"],
+    hits = [{"record_id": row["record"], "kind": row["kind"], "subject": row["subject"],
              "snippet": summary_preview(row["summary"] or ""), "exact_id": exact} for row in matches]
+    return hits, json.loads(matches[0]["document"]) if matches else None
 
 
-def search_research(bridge, binding, arguments, session, *, for_card=False, include_links=True):
+def search_research(bridge, binding, arguments, session, *, for_card=False, include_links=True, compact=False):
     query, mode, limit = arguments.get("query"), arguments.get("mode", "auto"), arguments.get("limit", 5)
     source = arguments.get("source")
     if not (arguments.keys() <= {"binding_token", "query", "mode", "limit", "project", "lab", "source"}
@@ -262,7 +270,9 @@ def search_research(bridge, binding, arguments, session, *, for_card=False, incl
     exact = ID.fullmatch(query) is not None
     if head is None or source == RECEIPT_SOURCE:
         # Journal receipts belong only to the project scope they were written under.
-        hits = receipt_hits(bridge, binding, query, exact, limit) if scope == binding["project"] else []
+        hits, best = receipt_hits(bridge, binding, query, exact, limit) if scope == binding["project"] else ([], None)
+        if compact and best:
+            hits[0]["finding_view"] = finding_view(best["kind"], best["fields"], best["inputs"])
         selected = recheck_read(binding, arguments, session, snapshot)
         return {"project": selected["project_name"], "lab": selected["lab_name"], "scope": scope,
                 "source": RECEIPT_SOURCE, "mode": "lexical", "hits": hits,
@@ -324,17 +334,21 @@ def search_research(bridge, binding, arguments, session, *, for_card=False, incl
                                       "lexical_rank", "semantic_rank", "semantic_similarity") if key in hit
         }})
 
+    if compact and hits and hits[0]["kind"] in {"occurrence", "derivation"}:
+        best = bridge.pinned_evidence(binding).document(hits[0]["record_id"])
+        if best:
+            hits[0]["finding_view"] = finding_view(best["kind"], best["fields"], best["inputs"])
     selected = recheck_read(binding, arguments, session, snapshot)
     coverage = "complete"
     if not exact and (report["index_complete"] is False
                       or (mode != "lexical" and report["semantic_index_complete"] is False)):
         coverage = "index_incomplete"
-    elif any(report[key] is True for key in ("limited_coverage", "vector_budget_exhausted", "query_limited")):
+    elif any(report.get(key) is True for key in ("limited_coverage", "vector_budget_exhausted", "query_limited")):
         coverage = "limited"
     return {"project": selected["project_name"], "lab": selected["lab_name"], "head": head, "scope": scope,
-            "mode": mode, "hits": hits, "coverage": coverage,
+            "mode": report["mode"], "hits": hits, "coverage": coverage,
             **({"fallback_reason": "model_unavailable"} if fallback else {}),
-            **{key: report[key] for key in COVERAGE}}
+            **{key: report[key] for key in COVERAGE if key in report}}
 
 
 JOURNAL_ONLY = object()

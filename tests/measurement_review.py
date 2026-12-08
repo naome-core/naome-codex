@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -63,7 +62,9 @@ def concurrent_capture():
                         reply = invoke(env, "hook", {"hook_event_name": "PostToolUse", **hook})
                         assert "systemMessage" not in reply, reply
                         with closing(sqlite3.connect(journal)) as db:
-                            assert db.execute("SELECT record FROM entry WHERE event=?", ("tool:one:parallel-tool",)).fetchone()[0]
+                            record, body = db.execute("SELECT record,document FROM entry WHERE event=?",
+                                                      ("tool:one:parallel-tool",)).fetchone()
+                            assert record is None and json.loads(body)["journal_only"]
                             assert not db.execute("SELECT 1 FROM tool_start WHERE call_id='parallel-tool'").fetchone()
                     assert not claim.done()
                 finally:
@@ -111,10 +112,10 @@ def main():
         note("question", "Did the audited length difference exceed ten tokens?")
         note("method", "Tokenize the two exact catalog byte sequences.")
         evidence = note("observation", "Independent counter output", sources=["Test counter fixture"])
-        hook = invoke(env, "hook", {"hook_event_name": "PostToolUse", "cwd": str(workspace), "session_id": "study",
-                                    "turn_id": "initial", "tool_name": "counter", "tool_use_id": "tool-1",
-                                    "tool_input": {}, "tool_response": {"exit_code": 0}})
-        event = re.search(r"1:0:[a-f0-9]{64}", hook["hookSpecificOutput"]["additionalContext"])[0]
+        invoke(env, "hook", {"hook_event_name": "PostToolUse", "cwd": str(workspace), "session_id": "study",
+                            "turn_id": "initial", "tool_name": "counter", "tool_use_id": "tool-1",
+                            "tool_input": {}, "tool_response": {"exit_code": 0}})
+        event = value(env, "archive_tool_event", binding_token=token, tool_call_id="tool-1")["local_record"]
         scalar = {"quantity": "length", "value": 890, "unit": "tokens"}
         reading = note("measurement", "Catalog length", measurement=scalar, inputs=[edge("evidence", evidence)])
         checked = write("claim", assertion=scalar, inputs=[edge("reading", reading)])

@@ -55,6 +55,21 @@ function widget(locale = 'en-GB') {
 }
 
 const view = widget();
+const recording = widget();
+recording.receive({structuredContent: {
+  view: 'recording', project: 'field-study', lab: 'trial', recording: 'ready',
+  hooks: {postToolUse: {enabled: true, trust: 'trusted'}},
+}});
+assert.deepEqual(recording.text(), [[
+  ['h2', 'Research recording'], ['p', 'Project field-study · Lab trial'], ['p', 'Recording is ready for this turn.'],
+]]);
+recording.receive({structuredContent: {
+  view: 'recording', project: 'field-study', lab: null, recording: 'hooks_inactive',
+  hooks: {postToolUse: {enabled: true, trust: 'modified'}},
+}});
+assert.deepEqual(recording.text(), [[
+  ['h2', 'Research recording'], ['p', 'Project field-study'], ['p', 'Recording is inactive. Review the Naome hooks in Codex Settings.'],
+]]);
 view.receive({});
 assert.equal(view.results.hidden, true);
 

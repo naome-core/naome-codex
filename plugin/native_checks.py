@@ -81,7 +81,7 @@ class NativeChecks:
                 {"role": "source-input", "target": source, "qualifier": qualifier},
             ]) for qualifier in qualifiers}
             head = self.call(directory, "snapshot", "Check the recorded input scopes")
-            report = self.call(directory, "impact", head, notice, "--compact", "--budget", "512")
+            report = self.call(directory, "impact", head, notice, "--budget", "512")
         if report["notice"] != notice or report["snapshot"] != head:
             raise DeliveryError("Protocol returned an unexpected correction check.")
         outside = report.get("outside_scope", {}).get("derivation", [])

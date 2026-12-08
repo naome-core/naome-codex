@@ -15,7 +15,8 @@ from pathlib import Path
 
 from claim_review import assess, document_at, initial_readings, review, review_correction
 from evidence import CONTEXT_KINDS, ID, KINDS, REFUTED_ASSERTION, TARGET_KINDS, has_support, reading_value, record_details
-from journal import latest_confirmed_receipts, open_journal
+from host_execution import PENDING_SHELL, reconcile_shells
+from journal import AWAITING_ARCHIVE, latest_confirmed_receipts, open_journal
 from local_paths import CONFIG_DIR, STATE_DIR
 from native_checks import NativeChecks
 from pinned_evidence import PinnedEvidence
@@ -196,6 +197,21 @@ class Bridge:
             if self.owns_workspace(self.projects[row["workspace_project"]], location, git_common_dir):
                 return self.resolve_binding(row)
 
+    def shell_invocation(self, cwd, session, call_id):
+        # A later turn can collect a running command. Its call ID still identifies the original start.
+        if not self.state.is_file():
+            return None
+        with self.open() as db:
+            rows = db.execute("""
+                SELECT t.turn,t.cwd FROM turn_route t WHERE t.session=? AND (
+                    EXISTS (SELECT 1 FROM tool_start s WHERE s.session=t.destination AND s.turn=t.turn
+                            AND s.call_id=? AND s.tool='Bash') OR
+                    EXISTS (SELECT 1 FROM entry e WHERE e.session=t.destination AND e.event='tool:'||t.turn||':'||?
+                            AND json_extract(e.document,'$.fields.tool_name')='Bash')) LIMIT 2
+            """, (session, call_id, call_id)).fetchall()
+        if len(rows) == 1:
+            return self.turn_binding(cwd, session, rows[0]["turn"])
+
     def authorized(self, token):
         if not isinstance(token, str) or not self.projects:
             return None
@@ -370,7 +386,8 @@ class Bridge:
 
         return documents
 
-    def enqueue(self, binding, event, category, subject, fields, inputs=(), *, replay_only=False, tool_reading=None, payload=None):
+    def enqueue(self, binding, event, category, subject, fields, inputs=(), *, replay_only=False,
+                tool_reading=None, benchmark_report=None, payload=None):
         document = {
             "kind": KINDS[category], "subject": subject, "scope": binding["project"],
             "fields": {**fields, "category": category, "codex_session": binding["codex_session"],
@@ -395,8 +412,10 @@ class Bridge:
                                  (session, event)).fetchone()
                 if research and context:
                     # Preserve retries of entries created before automatic context was part of the identity.
-                    if old and not pending and json.loads(old["document"])["inputs"] == [*inputs, *edges]:
-                        return old["offset"]
+                    if old and not pending:
+                        saved = json.loads(old["document"])
+                        if saved["inputs"] == [*inputs, *edges]:
+                            return old["offset"], saved
                     event = "research:" + digest([event, [(role, parent_reference(parent)) for role, parent in context]])
                     old = db.execute("SELECT offset, document FROM entry WHERE session=? AND event=?",
                                      (session, event)).fetchone()
@@ -408,7 +427,7 @@ class Bridge:
                             raise ValueError("This event identity already refers to different content.")
                     elif not research and any(saved["fields"].get(k) != value for k, value in fields.items()):
                         raise ValueError("This event identity already refers to different content.")
-                    return old["offset"]
+                    return old["offset"], saved
                 if replay_only:
                     raise ValueError("A direct measurement claim needs an assertion. Use evidence from a derivation for an interpreted result.")
                 if reading is None:
@@ -437,8 +456,16 @@ class Bridge:
                 if context and tool_reading is not None:
                     document["subject"] = tool_reading.get("quantity") or tool_reading["gauge"]
                     document["fields"].update(tool_reading, category="measurement", acquisition="tool_structured_content")
+                elif context and basis == "invocation" and benchmark_report is not None:
+                    document["subject"], report_fields, payload = benchmark_report
+                    document["fields"].update(report_fields, acquisition="tool_structured_content")
+                elif context and basis == "invocation" and fields["tool_name"] == "Bash":
+                    document["subject"] = "Observed research command"
+                    document["fields"]["acquisition"] = "codex_shell"
                 db.execute("DELETE FROM tool_start WHERE session=? AND turn=? AND call_id=?",
                            (session, binding["turn"], call_id))
+            if not research and "acquisition" not in document["fields"]:
+                document["journal_only"] = True
             if fields.get("hook_event") in ("Stop", "Interrupt"):
                 outstanding = self.unmatched_starts(db, binding)
                 if outstanding:
@@ -449,11 +476,15 @@ class Bridge:
                                 (session,)).fetchone()[0]
             db.execute("INSERT INTO entry(session,offset,event,document) VALUES (?,?,?,?)",
                        (session, offset, event, body))
+            if (document["fields"].get("acquisition") == "codex_shell"
+                    and "exit_code" not in fields):
+                db.execute(PENDING_SHELL)
+                db.execute("INSERT INTO pending_shell(session,offset) VALUES (?,?)", (session, offset))
             if payload is not None:
                 db.execute("INSERT INTO queued_payload VALUES (?,?,?)", (session, offset, payload))
             db.executemany("INSERT INTO pending_context(session,child,parent,role) VALUES (?,?,?,?)",
                            ((session, offset, parent, role) for role, parent in pending))
-        return offset
+        return offset, document
 
     @staticmethod
     def document(row):
@@ -469,12 +500,36 @@ class Bridge:
         return db.execute("SELECT count(*) FROM tool_start WHERE session=? AND turn=?",
                           (binding["session"], binding["turn"])).fetchone()[0]
 
+    @staticmethod
+    def tool_event(db, binding, call_id):
+        events = db.execute(
+            "SELECT offset,record,document,captured_at,local_rejection FROM entry "
+            "WHERE session=? AND event GLOB 'tool:*' AND json_extract(document,'$.fields.tool_call_id')=? LIMIT 2",
+            (binding["session"], call_id),
+        ).fetchall()
+        if len(events) != 1:
+            raise ValueError("No unique tool observation for this ID in the selected chat and lab.")
+        original = events[0]
+        resolved = db.execute("SELECT offset,record,document,captured_at,local_rejection FROM entry "
+                              "WHERE session=? AND event=?", (binding["session"], f"shell-result:{original['offset']}")).fetchone()
+        return resolved or original
+
+    def archive_tool_event(self, binding, call_id):
+        with self.open() as db:
+            db.execute("BEGIN IMMEDIATE")
+            check_route(db, binding, active=True)
+            row = self.tool_event(db, binding, call_id)
+            db.execute("UPDATE entry SET document=json_remove(document,'$.journal_only') "
+                       "WHERE session=? AND offset=? AND json_extract(document,'$.journal_only')=1",
+                       (binding["session"], row["offset"]))
+        return self.archive(binding, row["offset"])
+
     def status(self, binding):
         session = binding["session"]
         with self.open() as db:
             db.execute("BEGIN")
             pending = db.execute(
-                "SELECT count(*) FROM entry WHERE session=? AND record IS NULL AND local_rejection IS NULL", (session,),
+                "SELECT count(*) FROM entry WHERE session=? AND " + AWAITING_ARCHIVE.format(row="entry"), (session,),
             ).fetchone()[0]
             record = db.execute(
                 "SELECT record FROM entry WHERE session=? AND record IS NOT NULL ORDER BY offset DESC LIMIT 1",
@@ -510,6 +565,7 @@ class Bridge:
                     "category": fields["category"],
                     "captured_at": row["captured_at"].replace(" ", "T") + "Z",
                     "summary": fields.get("summary"), "sources": fields.get("sources", []),
+                    **{name: fields[name] for name in ("benchmark", "artifact", "evaluation") if name in fields},
                     **record_details(document),
                     **({"review": review(self, db, binding, row["record"], document, self.pinned_evidence(binding))} if document["kind"] == "claim" else {}),
                 })
@@ -521,8 +577,8 @@ class Bridge:
         with self.open() as db:
             if offset is None:
                 offsets = [row[0] for row in db.execute(
-                    "SELECT offset FROM entry WHERE session=? AND record IS NULL AND local_rejection IS NULL "
-                    "ORDER BY offset LIMIT 16", (session,))]
+                    "SELECT offset FROM entry WHERE session=? AND " + AWAITING_ARCHIVE.format(row="entry")
+                    + " ORDER BY offset LIMIT 16", (session,))]
             else:
                 offsets = [offset]
             result = {}
@@ -533,7 +589,7 @@ class Bridge:
                 # A parent's acknowledgment atomically fills the child's inputs and removes its pending links.
                 row = db.execute("SELECT entry.*, (SELECT bytes FROM queued_payload p WHERE p.session=entry.session "
                                  "AND p.offset=entry.offset) AS payload FROM entry "
-                                 "WHERE session=? AND offset=? AND record IS NULL AND local_rejection IS NULL AND NOT EXISTS "
+                                 "WHERE session=? AND offset=? AND " + AWAITING_ARCHIVE.format(row="entry") + " AND NOT EXISTS "
                                  "(SELECT 1 FROM pending_context WHERE session=entry.session AND child=entry.offset)",
                                  (session, position)).fetchone()
                 if row is None:
@@ -598,7 +654,7 @@ class Bridge:
             if offset is not None:
                 saved = db.execute(
                     "SELECT record,document,local_rejection,(SELECT count(*) FROM entry pending "
-                    "WHERE pending.session=e.session AND pending.record IS NULL AND pending.local_rejection IS NULL) AS pending_local "
+                    "WHERE pending.session=e.session AND " + AWAITING_ARCHIVE.format(row="pending") + ") AS pending_local "
                     "FROM entry e WHERE e.session=? AND e.offset=?", (session, offset),
                 ).fetchone()
                 result.update(local_record=saved["record"], document=json.loads(saved["document"]),
@@ -615,7 +671,7 @@ class Bridge:
         return db.execute(
             "SELECT b.session, b.project, b.lab, count(*) AS pending_local "
             "FROM binding b JOIN entry e USING(session) "
-            "WHERE b.project=? AND e.record IS NULL AND e.local_rejection IS NULL "
+            "WHERE b.project=? AND " + AWAITING_ARCHIVE.format(row="e") + " "
             "AND b.session IN (SELECT destination FROM turn_route WHERE session=? UNION SELECT ?) "
             "GROUP BY b.session, b.project, b.lab ORDER BY b.session", (binding["project"], session, session),
         ).fetchall()
@@ -637,6 +693,7 @@ class Bridge:
     def flush(self, binding):
         """Retry this chat's accepted records using their original lab."""
         with self.open() as db:
+            reconcile_shells(self, db, binding)
             destinations = [row for row in self.pending_destinations(db, binding) if self.lab_allowed(row)]
         destinations.sort(key=lambda row: row["session"] != binding["session"])
         deadline = time.monotonic() + 2

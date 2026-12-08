@@ -5,8 +5,10 @@ import json
 import os
 import sys
 
+from benchmark import benchmark_report
 from bridge import BRIDGE_ERRORS, Bridge, digest, encode
 from evidence import execution_status, measurement
+from host_execution import command_outcome
 from study import begin_tool
 
 INPUT_LIMIT = 8 * 1024 * 1024
@@ -21,7 +23,7 @@ def context_output(binding, progress, projects):
         "For authorized R&D, follow naome-lab-research. Capture evidence quietly in the selected local archive "
         "within recording permissions and "
         "continue without retrying denied writes. Routine hooks record automatically. "
-        "Use lookup_research for analysis and show_research for requested cards."
+        "Use lookup_research for analysis and show_research for requested cards. At research start, show_research(view=recording) checks the lab and installed hooks."
     )
     if progress["chat_pending_local"]:
         context += (f" Selected lab pending: {progress['pending_local']}. "
@@ -66,6 +68,10 @@ def hook(payload):
         progress = bridge.flush(binding)
         return context_output(binding, progress, bridge.project_catalog())
     binding = bridge.turn_binding(cwd, session, turn)
+    if event == "PostToolUse" and name == "Bash":
+        original = bridge.shell_invocation(cwd, session, call_id)
+        if original:
+            binding, turn = original, original["turn"]
     if not binding:
         return {}
     if event == "PreToolUse":
@@ -82,6 +88,11 @@ def hook(payload):
             if type(response.get("isError")) is bool:
                 fields["isError"] = response["isError"]
         fields["execution_status"] = execution_status(fields)
+        if name == "Bash":
+            if "exit_code" in fields:
+                fields["execution_source"] = "codex_hook"
+            else:
+                fields.update(command_outcome(session, turn, call_id))
         reading = None
         structured = response.get("structuredContent") if isinstance(response, dict) else None
         if isinstance(structured, dict) and fields["execution_status"] != "failed":
@@ -90,26 +101,34 @@ def hook(payload):
             except ValueError:
                 pass  # Other tool schemas remain ordinary hash-only observations.
         key = f"tool:{turn}:{call_id}"
-        offset = bridge.enqueue(binding, key, "observation", "Observed Codex tool completion", fields,
-                                tool_reading=reading)
-        local = bridge.archive(binding, offset)
-        receipt = local["local_record"]
-        document = local["document"]
-        saved = document["fields"]
-        if (receipt and fields["execution_status"] != "failed" and saved.get("context_basis") != "unobserved_start"
-                and not document["inputs"]):
-            return {}
-        context = f"NAOME {saved['category']} {receipt}." if receipt else f"NAOME event {key} is in the pending local queue."
+        report = (benchmark_report(bridge, binding, name, call_id, response)
+                  if reading is None and fields["execution_status"] != "failed" else None)
+        offset, document = bridge.enqueue(binding, key, "observation", "Observed Codex tool completion", fields,
+                                          tool_reading=reading, benchmark_report=report)
+        if document.get("journal_only"):
+            if fields["execution_status"] == "failed":
+                context = f"NAOME journal recorded failed tool call {call_id}."
+            elif document["inputs"]:
+                context = f"NAOME journal tool call {call_id}."
+            else:
+                return {}
+        else:
+            local = bridge.archive(binding, offset)
+            receipt, archived = local["local_record"], local["document"]
+            status = archived["fields"]
+            if (receipt and fields["execution_status"] != "failed" and status.get("context_basis") != "unobserved_start"
+                    and not archived["inputs"]):
+                return {}
+            context = (f"NAOME {status['category']} {receipt}." if receipt
+                       else f"NAOME event {key} is in the pending local queue.")
         return {"hookSpecificOutput": {
             "hookEventName": event,
             "additionalContext": context,
         }}
     elif event in {"Stop", "Interrupt"}:
-        offset = bridge.enqueue(binding, f"{event}:{turn}", "observation", "Observed Codex turn event",
-                                {"codex_turn": turn, "hook_event": event, "recorded_by": "Codex hook"})
-        if event == "Interrupt":
-            bridge.archive(binding, offset, budget=0.8)
-        else:
+        bridge.enqueue(binding, f"{event}:{turn}", "observation", "Observed Codex turn event",
+                       {"codex_turn": turn, "hook_event": event, "recorded_by": "Codex hook"})
+        if event == "Stop":
             progress = bridge.flush(binding)
             messages = []
             if progress["chat_pending_local"] or progress.get("local_retry") or progress.get("chat_pending_reviews"):

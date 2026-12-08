@@ -54,7 +54,8 @@ def main():
         assert value(env, "select_lab", binding_token=b, lab="B")["lab"] == "B"
         pending = archive(b, "Evidence for B")
         assert pending["lab"] == "B" and pending["local_record"] is None and pending["pending_local"] == 1
-        assert "pending local queue" in json.dumps(tool_event("two", "deferred"))
+        assert tool_event("two", "deferred") == {}
+        assert value(env, "archive_tool_event", binding_token=b, tool_call_id="deferred")["pending_local"] == 2
         assert "before recording" in value(env, "select_lab", error=True, binding_token=b, lab="A", remember=True)
 
         a2, context = prompt(env, workspace, session, "three")
@@ -87,7 +88,7 @@ def main():
         assert cli(lab_b, "show", head, selected["record_id"])["subject"] == "Evidence for B"
         assert value(env, "lookup_research", binding_token=a2)["records"][0]["record_id"] == first["local_record"]
         with closing(sqlite3.connect(journal)) as db, db:
-            assert db.execute("SELECT count(*) FROM entry WHERE record IS NULL").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM entry WHERE record IS NULL").fetchone()[0] == 1
 
         del project["default_lab"]
         config.write_text(json.dumps(settings))
@@ -98,6 +99,7 @@ def main():
         value(env, "select_lab", binding_token=unselected, lab="B", remember=True)
         lookup = value(env, "inspect_research", binding_token=unselected, tool_call_id="late", view="record")
         assert lookup["fields"]["codex_turn"] == "two" and lookup["lab"] == "B"
+        assert lookup["archive_state"] == "journal_only"
         question = value(env, "capture_research", binding_token=unselected, category="question",
                          title="Study in B", summary="Compare B readings.", sources=[])["local_record"]
         other_chat, _ = prompt(env, workspace, "other-chat", "resume")

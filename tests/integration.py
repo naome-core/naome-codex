@@ -150,6 +150,7 @@ def main():
         assert descriptors.keys() == {
             "create_project", "research_status", "select_lab", "resume_research",
             "lookup_research", "show_research", "inspect_research", "assess_research", "capture_research", "retry_research_delivery",
+            "archive_tool_event",
         }
         assert descriptors["lookup_research"]["annotations"]["readOnlyHint"] is True
         assert descriptors["capture_research"]["annotations"]["readOnlyHint"] is False
@@ -438,10 +439,17 @@ def main():
         quiet = call_tool("inspect_research", hook_token, tool_call_id="linked")
         quiet_record = json.loads(quiet["content"][0]["text"])
         assert quiet_record["tool_call_id"] == "linked" and quiet_record["execution_status"] == "succeeded"
+        assert quiet_record["archive_state"] == "journal_only" and quiet_record["record_id"] is None
         assert call_tool("inspect_research", other_token, tool_call_id="linked")["isError"]
+        assert call_tool("archive_tool_event", other_token, tool_call_id="linked")["isError"]
+        error, promoted = tool("archive_tool_event", hook_token, tool_call_id="linked")
+        promoted = json.loads(promoted)
+        assert not error and promoted["local_record"] and promoted["pending_local"] == 0
+        failed, repeated = tool("archive_tool_event", hook_token, tool_call_id="linked")
+        assert not failed and json.loads(repeated) == promoted
         failed = hook("PostToolUse", linked, "reader-session", **{**event, "tool_use_id": "failure",
                                                                    "tool_response": {"exit_code": 1}})
-        assert "NAOME observation 1:" in json.dumps(failed)
+        assert "NAOME journal recorded failed tool call failure" in json.dumps(failed)
         unknown = hook("PostToolUse", linked, "reader-session", **{**event, "tool_use_id": "unknown",
                                                                     "tool_response": {}})
         assert unknown == {}

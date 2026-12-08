@@ -1,4 +1,4 @@
-"""Read explicitly selected research files in their enrolled workspace."""
+"""Read explicitly selected research files from an enrolled workspace or a configured research directory."""
 
 import hashlib
 import json
@@ -15,6 +15,8 @@ MAX_ARTIFACT_BYTES = 256 * 1024
 MEDIA_NAME = r"[A-Za-z0-9][A-Za-z0-9!#$&.^_+-]{0,63}"
 MEDIA_TYPE = rf"^{MEDIA_NAME}/{MEDIA_NAME}$"
 ARTIFACT_FILE = object_schema({
+    "root": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$",
+             "description": "Optional project artifact_roots name for a separate research directory."},
     "file": {"type": "string", "minLength": 1, "maxLength": 500},
     "media_type": {"type": "string", "pattern": MEDIA_TYPE},
     "locator": {**TEXT, "description": "Relevant section, passage, table, or range in the cited source."},
@@ -48,7 +50,7 @@ def open_workspace_file(root, path):
         os.close(parent)
 
 
-def read_workspace_file(bridge, binding, filename, limit):
+def read_workspace_file(bridge, binding, filename, limit, *, root_name=None):
     if not isinstance(filename, str) or not filename or len(filename) > 500:
         raise ValueError("Provide a workspace-relative file path.")
     relative = Path(filename)
@@ -57,10 +59,22 @@ def read_workspace_file(bridge, binding, filename, limit):
     if not binding["cwd"]:
         raise ValueError("Start a new turn in the enrolled workspace to capture a file.")
     root = Path(binding["cwd"]).resolve(strict=True)
+    if root_name is not None:
+        roots = bridge.projects[binding["project"]].get("artifact_roots", {})
+        if (not isinstance(root_name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}", root_name)
+                or not isinstance(roots, dict) or not isinstance(roots.get(root_name), str)
+                or not Path(roots[root_name]).is_absolute()):
+            raise ValueError("Select an artifact root configured for the current project.")
+        root = Path(roots[root_name]).resolve(strict=True)
     path = (root / relative).resolve(strict=True)
     if root not in path.parents or not path.is_file():
         raise ValueError("The research file must be a regular file inside the enrolled workspace.")
-    if bridge.project_at(str(path.parent)) != binding["project"]:
+    if root_name is not None:
+        from bridge import git_common_dir
+        if any(bridge.owns_workspace(project, path.parent, git_common_dir)
+               for scope, project in bridge.projects.items() if scope != binding["project"]):
+            raise ValueError("The research file belongs to a different workspace.")
+    elif bridge.project_at(str(path.parent)) != binding["project"]:
         raise ValueError("The research file belongs to a different workspace.")
     with os.fdopen(open_workspace_file(root, path), "rb") as source:
         opened = os.fstat(source.fileno())
@@ -96,7 +110,11 @@ def read_artifact_file(bridge, binding, spec):
             or not isinstance(spec["media_type"], str) or not re.fullmatch(MEDIA_TYPE, spec["media_type"])
             or ("locator" in spec and not text_field(spec["locator"]))):
         raise ValueError("Provide an artifact file, a type/subtype media type, and an optional source locator.")
-    raw, artifact = read_workspace_file(bridge, binding, spec["file"], MAX_ARTIFACT_BYTES)
+    if "root" in spec and not isinstance(spec["root"], str):
+        raise ValueError("Select a configured artifact root by name.")
+    raw, artifact = read_workspace_file(bridge, binding, spec["file"], MAX_ARTIFACT_BYTES, root_name=spec.get("root"))
+    if "root" in spec:
+        artifact["root"] = spec["root"]
     artifact["media_type"] = spec["media_type"].lower()
     if "locator" in spec:
         artifact["locator"] = spec["locator"].strip()

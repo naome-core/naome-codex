@@ -7,12 +7,11 @@ import time
 from archive_search import RECEIPT_SOURCE, TIMEOUT, matches_scope, recheck_evidence, recheck_read, search_runtime
 from claim_review import live_impact, review
 from evidence import (
-    DESIGN, EVALUATION, ID, RECORD_ID, contrast_hypotheses,
+    DESIGN, EVALUATION, ID, contrast_hypotheses,
     plan_contrast, question_targets, reading_value, record_details, workflow_value,
 )
 from journal import CONFIRMED_RESEARCH, CONFIRMED_RESEARCH_FILTER
-from network_study import StudyUnavailable, study_report
-from protocol_cli import DeliveryError, archive_file
+from protocol_cli import DeliveryError
 from research_card import measurement_display, research_text, summary_preview
 
 LIMIT = 64
@@ -20,7 +19,6 @@ TASK_LIMIT = 16
 CARD_TEXT_LIMIT = 8
 WORKFLOW_READ_LIMIT = 16
 WORKFLOW_TEXT_LIMIT = 12_000
-FOLLOW_UP_RESULT_LIMIT = 6
 WORKFLOW_FIELDS = {"plan": ("design", DESIGN), "derivation": ("evaluation", EVALUATION)}
 CARD_TEXT_KINDS = ("question", "closure", "derivation", "claim", "notice", "occurrence", "plan")
 RECORD_REFERENCE = re.compile(r"1:[012]:[0-9a-f]{64}")
@@ -120,7 +118,7 @@ def question_view(report, root, head, scope):
             reasons.add("linked_records_omitted")
         row = {"record_id": record["id"], "kind": record["kind"], "title": record["subject"],
                "text": record.get("text"), "inputs": links,
-               **{k: record[k] for k in ("selection_status", "reported_standing", "open_checks") if record.get(k)}}
+               **{k: record[k] for k in ("selection_status", "assessment_status", "reported_standing", "open_checks") if record.get(k)}}
         tasks = record.get("carried_open_tasks")
         if record["kind"] == "assessment" and tasks:
             predecessor = (record.get("assessment_scope") or {}).get("reassessed_from")
@@ -153,60 +151,7 @@ def scoped_contrast(document, visible, read_document):
     return None
 
 
-def apply_study(report, rows, question, focuses, config, archive, head, read_document):
-    if head is None:
-        report["study_analysis"] = {"status": "needs_evidence", "open": [{"code": "study_snapshot_required"}]}
-        if focuses:
-            report["test_selection"] = {"state": "study_snapshot_required"}
-        return
-    request = {"head": head, "question": question, "focus_results": list(focuses)}
-    try:
-        analysis = study_report(config, request, archive)
-    except StudyUnavailable:
-        report["limited_coverage"] = True
-        report["coverage_reasons"].append("workflow_analysis_unavailable")
-        if focuses:
-            basis = {"basis_result": focuses[0]} if len(focuses) == 1 else {"basis_results": list(focuses)}
-            report["test_selection"] = {**basis, "state": "analysis_unavailable"}
-        return
-    report["study_analysis"] = {key: analysis[key] for key in ("status", "basis", "open")}
-    if analysis["status"] == "needs_evidence":
-        report["limited_coverage"] = True
-        report["coverage_reasons"].append("study_evidence_incomplete")
-    visible = {record["record_id"] for record in report["records"]}
-    highlights = {key: analysis.get(key) for key in ("plans", "evaluations", "shared_evidence", "test_selection")}
-    if set(RECORD_REFERENCE.findall(json.dumps(highlights))) - visible:
-        report["limited_coverage"] = True
-        report["coverage_reasons"].append("analysis_outside_visible_scope")
-        return
-    for field, result_key in (("plans", "discrimination"), ("evaluations", "contrast_check")):
-        for identifier, result in analysis.get(field, {}).items():
-            if identifier in rows:
-                rows[identifier][result_key] = result
-    for identifier, result in analysis.get("evaluation_reviews", {}).items():
-        if identifier not in rows or "evaluation" not in rows[identifier]:
-            continue
-        notices = [notice for notice in result["notices"]
-                   if (read_document(notice) or {}).get("kind") == "notice"]
-        limited = result["limited_coverage"] or len(notices) != len(result["notices"])
-        state = "incomplete" if result["notices"] and not notices else result["state"]
-        rows[identifier]["evidence_review"] = {
-            "state": state, "notices": notices, "limited_coverage": limited,
-        }
-        if limited:
-            report["limited_coverage"] = True
-            if "evaluation_review_incomplete" not in report["coverage_reasons"]:
-                report["coverage_reasons"].append("evaluation_review_incomplete")
-    if analysis.get("shared_evidence"):
-        report["shared_evidence"] = analysis["shared_evidence"]
-    if analysis.get("shared_evidence_incomplete"):
-        report["limited_coverage"] = True
-        report["coverage_reasons"].append("shared_evidence_incomplete")
-    if analysis.get("test_selection") is not None:
-        report["test_selection"] = analysis["test_selection"]
-
-
-def add_workflow(report, root, load_documents, read_record, config, archive, focuses=(), *, head=None):
+def add_workflow(report, root, load_documents, read_record):
     records = report["records"]
     visible = {row["record_id"] for row in records}
     candidates = {row["record_id"]: row for row in records if row["kind"] in WORKFLOW_FIELDS
@@ -217,9 +162,9 @@ def add_workflow(report, root, load_documents, read_record, config, archive, foc
             previous = candidates.get(edge["target"])
             if edge["role"] == "previous-version" and previous and previous["kind"] == row["kind"]:
                 predecessors.setdefault(edge["target"], []).append(identifier)
-    preferred = sorted(candidates, key=lambda identifier: (identifier not in focuses, identifier in predecessors,
+    preferred = sorted(candidates, key=lambda identifier: (identifier in predecessors,
                                                            candidates[identifier]["kind"] == "plan"))
-    ordered = dict.fromkeys(identifier for identifier in focuses if identifier in candidates)
+    ordered = {}
     for identifier in preferred:
         ordered[identifier] = None
         # A current evaluation needs the exact plan that set its criterion, even if the plan was later revised.
@@ -230,7 +175,6 @@ def add_workflow(report, root, load_documents, read_record, config, archive, foc
     incomplete = len(ordered) > WORKFLOW_READ_LIMIT
     contrast_incomplete = False
     selected = list(ordered)[:WORKFLOW_READ_LIMIT]
-    structured = False
     documents = load_documents(selected) if selected else {}
 
     def read_document(identifier):
@@ -273,19 +217,12 @@ def add_workflow(report, root, load_documents, read_record, config, archive, foc
                 continue
             text_remaining -= size
             row["contrast"] = {**contrast, "outcomes": outcomes}
-            structured = True
-            continue
-
-        structured = True
     if incomplete:
         report["limited_coverage"] = True
         report["coverage_reasons"].append("workflow_details_incomplete")
     if contrast_incomplete:
         report["limited_coverage"] = True
         report["coverage_reasons"].append("contrast_check_incomplete")
-    if structured or focuses:
-        apply_study(report, candidates, root, focuses, config, archive, head, read_document)
-
 
 
 def pinned_workflow_documents(db, target, pinned, selected, visible):
@@ -327,7 +264,7 @@ def question_card_content(rows, read_document):
     return content
 
 
-def journal_question(bridge, target, root, scope, include_question_content, include_workflow, focuses):
+def journal_question(bridge, target, root, scope, include_question_content, include_workflow):
     if scope != target["project"]:
         raise ValueError("No confirmed Codex question at this ID in the selected scope.")
     select = "SELECT e.record, e.document"
@@ -369,8 +306,7 @@ def journal_question(bridge, target, root, scope, include_question_content, incl
         report = {"source": RECEIPT_SOURCE, "scope": scope, "records": rows,
                   "limited_coverage": True, "coverage_reasons": sorted(reasons)}
         if include_workflow:
-            add_workflow(report, root, lambda identifiers: documents, documents.get,
-                         bridge.config, archive_file(target["lab"]), focuses)
+            add_workflow(report, root, lambda identifiers: documents, documents.get)
     if include_question_content:
         report["card_content"] = question_card_content(rows, documents.get)
     return report
@@ -381,33 +317,24 @@ def inspect_research(bridge, binding, arguments, session, *, include_question_co
     include_workflow = arguments.get("include_workflow", False)
     if "include_workflow" in arguments and (view != "question" or type(include_workflow) is not bool):
         raise ValueError("Use a boolean include_workflow only with view=question.")
-    focus = arguments.get("focus_result")
-    if "focus_result" in arguments and (not include_workflow or not isinstance(focus, str)
-                                        or re.fullmatch(RECORD_ID, focus) is None):
-        raise ValueError("Use a result record ID as focus_result with include_workflow=true.")
-    focuses = (focus,) if focus else ()
-    if "focus_results" in arguments:
-        selected = arguments["focus_results"]
-        if (not include_workflow or focus is not None or not isinstance(selected, list)
-                or not 2 <= len(selected) <= FOLLOW_UP_RESULT_LIMIT
-                or not all(isinstance(item, str) and re.fullmatch(RECORD_ID, item) for item in selected)
-                or len(set(selected)) != len(selected)):
-            raise ValueError("Use two to six distinct result IDs as focus_results with include_workflow=true and omit focus_result.")
-        focuses = tuple(sorted(selected))
     if "tool_call_id" in arguments:
         call_id = arguments["tool_call_id"]
         if (set(arguments) - {"binding_token", "tool_call_id", "view"} or view != "record"
                 or not isinstance(call_id, str) or not 0 < len(call_id) <= 180):
             raise ValueError("Use a tool call ID from this chat and lab for a record lookup.")
         with bridge.open() as db:
-            rows = db.execute("SELECT DISTINCT record FROM entry WHERE session=? AND record IS NOT NULL "
-                              "AND event GLOB 'tool:*' AND json_extract(document,'$.fields.tool_call_id')=? LIMIT 2",
-                              (binding["session"], call_id)).fetchall()
-        if len(rows) != 1:
-            raise ValueError("No unique confirmed tool observation for this ID in the selected chat and lab.")
-        arguments = {"binding_token": arguments["binding_token"], "record_id": rows[0][0]}
+            row = bridge.tool_event(db, binding, call_id)
+        if row["record"] is None:
+            document = json.loads(row["document"])
+            return {"source": "codex_journal", "project": binding["project_name"], "lab": binding["lab_name"],
+                    "kind": document["kind"], "title": document["subject"], "fields": document["fields"],
+                    "captured_at": row["captured_at"].replace(" ", "T") + "Z",
+                    "record_id": None, "archive_state": ("journal_only" if document.get("journal_only") else
+                                                        "rejected" if row["local_rejection"] else "pending"),
+                    **record_details(document)}
+        arguments = {"binding_token": arguments["binding_token"], "record_id": row["record"]}
     root = arguments.get("record_id")
-    if (arguments.keys() - {"binding_token", "project", "lab", "record_id", "view", "include_workflow", "focus_result", "focus_results"}
+    if (arguments.keys() - {"binding_token", "project", "lab", "record_id", "view", "include_workflow"}
             or view not in ("record", "question", "impact", "live_impact") or not isinstance(root, str) or not ID.fullmatch(root)):
         raise ValueError("Provide a record ID and a supported research view.")
     target = bridge.read_destination(binding, arguments)
@@ -426,7 +353,7 @@ def inspect_research(bridge, binding, arguments, session, *, include_question_co
     snapshot = bridge.configured_snapshot(target, required=view != "question")
     head, scope, executable = snapshot
     if head is None:
-        data = journal_question(bridge, target, root, scope, include_question_content, include_workflow, focuses)
+        data = journal_question(bridge, target, root, scope, include_question_content, include_workflow)
         recheck_read(target, arguments, session, snapshot)
         return {**result, **data}
     if view == "question":
@@ -451,7 +378,7 @@ def inspect_research(bridge, binding, arguments, session, *, include_question_co
             if include_workflow:
                 visible = [row["record_id"] for row in data["records"]]
                 add_workflow(data, root, lambda selected: pinned_workflow_documents(db, target, pinned, selected, visible),
-                             pinned.document, bridge.config, archive_file(target["lab"]), focuses, head=head)
+                             pinned.document)
         if include_question_content:
             result["card_content"] = question_card_content(data["records"], pinned.document)
     else:
@@ -465,7 +392,7 @@ def inspect_research(bridge, binding, arguments, session, *, include_question_co
 
         if scoped_kind(root) != "notice":
             raise ValueError("The approved snapshot has no readable notice at this ID in the selected scope.")
-        native = bridge.call(target["lab"], "impact", head, root, "--compact", "--budget", "512",
+        native = bridge.call(target["lab"], "impact", head, root, "--budget", "512",
                              executable=executable, timeout=8)
         if native.get("snapshot") != head or native.get("notice") != root:
             raise DeliveryError("NAOME returned a different notice or snapshot.")

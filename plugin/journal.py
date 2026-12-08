@@ -9,6 +9,9 @@ RESEARCH_ENTRY = (
     "({row}.record IS NOT NULL AND ({row}.event GLOB 'research:*' "
     "OR json_extract({row}.document,'$.fields.acquisition')='tool_structured_content'))"
 )
+# A missing policy identifies an existing archive write, including legacy pending rows.
+AWAITING_ARCHIVE = ("{row}.record IS NULL AND {row}.local_rejection IS NULL "
+                    "AND COALESCE(json_extract({row}.document,'$.journal_only'),0)=0")
 CONFIRMED_RESEARCH_FILTER = "b.project=? AND b.lab=? AND " + RESEARCH_ENTRY.format(row="e")
 CONFIRMED_RESEARCH = " FROM binding b JOIN entry e USING(session) WHERE " + CONFIRMED_RESEARCH_FILTER
 RESEARCH_RECEIPTS_INDEX_NAME = "entry_research_receipts"

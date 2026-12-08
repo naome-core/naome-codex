@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from integration import ENTRY, NAO, call, cli, initialize, instrument_cli, invoke, prompt, value
+from integration import ENTRY, NAO, call, cli, initialize, invoke, prompt, value
 
 
 def check(root):
@@ -87,17 +87,19 @@ def check(root):
                                        ("bad-types", {"exit_code": False, "isError": 0}, "unknown")):
         hook("PreToolUse", "Bash", identifier)
         reported = hook("PostToolUse", "Bash", identifier, tool_response=output)
-        assert "NAOME observation 1:" in reported["hookSpecificOutput"]["additionalContext"]
-        assert read(identifier)["execution_status"] == status and "measurement" not in read(identifier)
+        event = read(identifier)
+        assert event["execution_status"] == status and "measurement" not in event
+        assert event["record_id"] and event["acquisition"] == "codex_shell"
+        assert event["record_id"] in reported["hookSpecificOutput"]["additionalContext"]
     hook("PreToolUse", meter, "delayed")
     assert tool("research_status")["unmatched_tool_starts"] == 1
     assert "without a recorded completion" in hook("Stop", "", "")["systemMessage"]
-    stop_id = tool("research_status")["local_record"]
-    stop = tool("inspect_research", record_id=stop_id)
-    assert stop["hook_event"] == "Stop" and stop["unmatched_tool_starts"] == 1
+    with closing(sqlite3.connect(env["NAOME_CODEX_STATE"])) as db:
+        stop, archived = db.execute("SELECT document,record FROM entry WHERE event='Stop:start'").fetchone()
+    stop = json.loads(stop)
+    assert archived is None and stop["journal_only"] and stop["fields"]["unmatched_tool_starts"] == 1
     acquired = tool("lookup_research", query=receipts[1])
     assert acquired["hits"][0]["record_id"] == receipts[1] and acquired["hits"][0]["exact_id"]
-    assert tool("lookup_research", query=stop_id)["hits"] == []
     turn = "continue"
     token, _ = prompt(env, work, chat, turn)
     assert "different question" in tool("resume_research", question=qa, plan=mb, error=True)
@@ -127,7 +129,7 @@ def check(root):
     assert second_context["inputs"] == [{"role": "question", "target": qb}]
     recent = tool("lookup_research", limit=10)
     recent_ids = [record["record_id"] for record in recent["records"]]
-    assert second_context["record_id"] in recent_ids and stop_id not in recent_ids
+    assert second_context["record_id"] in recent_ids
     with closing(sqlite3.connect(env["NAOME_CODEX_STATE"])) as writer, closing(
         sqlite3.connect(env["NAOME_CODEX_STATE"])
     ) as reader:
@@ -198,10 +200,7 @@ def research_files(root):
     (work / "evidence").mkdir()
     nested = work / "separate"
     nested.mkdir()
-    network_started = root / "network-started"
-    network = instrument_cli(root / "network.py", "import sys\nfrom pathlib import Path\n"
-                             f"Path({str(network_started)!r}).touch()\nsys.exit(1)\n")
-    cfg.write_text(json.dumps({"nao": str(NAO), "network": {"command": str(network)}, "projects": {
+    cfg.write_text(json.dumps({"nao": str(NAO), "projects": {
         "study": {"workspace": str(work), "lab": str(lab)}, "other": {"workspace": str(nested), "lab": str(lab)},
     }}))
     env = dict(os.environ, NAOME_CODEX_CONFIG=str(cfg), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
@@ -318,7 +317,6 @@ def research_files(root):
         path.unlink()
         path.symlink_to(cfg)
         assert capture("observation", "Outside project", artifact=artifact, error=True)
-    assert not network_started.exists(), "Local capture or readback launched Network."
 
 
 def worktree_file(root):
@@ -383,6 +381,95 @@ def interleaved_delivery(root):
     ]
 
 
+def benchmark_acquisition(root):
+    work, lab, config, journal = (root / name for name in ("work", "lab", "config.json", "journal.sqlite"))
+    work.mkdir(parents=True)
+    initialize(lab)
+    filename = work / "runs.json"
+    raw = b'{"a":{"services":{"one":{"input":10},"two":{"input":20}}},"b":{"services":{"one":{"input":12}}}}'
+    filename.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    project = {"workspace": str(work), "lab": str(lab), "benchmark_reports": {"fixture": {
+        "file": filename.name, "title": "Fixture timing benchmark", "conditions": {"Control": ["a"], "Trial": ["b"]},
+        "limits": "One comparison. This result measures input tokens only.",
+        "metrics": {"model input": {"path": ["services", "*", "input"], "unit": "tokens"}},
+    }}}
+    settings = {"nao": str(NAO), "projects": {"study": project}}
+    config.write_text(json.dumps(settings), encoding="utf-8")
+    env = dict(os.environ, NAOME_CODEX_CONFIG=str(config), NAOME_CODEX_STATE=str(journal))
+    token, _ = prompt(env, work, "bench", "run")
+
+    def tool(name, **args):
+        return value(env, name, binding_token=token, **args)
+
+    def complete(call_id, marker, *, pre=True, status=0):
+        data = {"cwd": str(work), "session_id": "bench", "turn_id": "run", "tool_name": "Bash",
+                "tool_use_id": call_id, "tool_input": {}}
+        if pre:
+            invoke(env, "hook", {**data, "hook_event_name": "PreToolUse"})
+        reply = invoke(env, "hook", {**data, "hook_event_name": "PostToolUse", "tool_response": {
+            "output": f"NAOME_BENCHMARK fixture {marker}\n", "exit_code": status}})
+        record = tool("inspect_research", tool_call_id=call_id, view="record")
+        return reply, record
+
+    assert complete("routine", digest)[1]["archive_state"] == "journal_only"
+    question = tool("capture_research", category="question", title="Do we use fewer tokens?", summary="Compare runs.",
+                    sources=[])["local_record"]
+    method = tool("capture_research", category="method", title="Measure input tokens", summary="Compare one pair.",
+                  sources=[])["local_record"]
+    assert tool("lookup_research", query="Fixture timing benchmark")["hits"] == []
+    assert complete("wrong-bytes", "a" * 64)[1]["fields"]["acquisition"] == "codex_shell"
+    assert complete("missing-start", digest, pre=False)[1]["archive_state"] == "journal_only"
+    assert complete("failed", digest, status=1)[1]["fields"]["acquisition"] == "codex_shell"
+    bad = b'{"a":{"services":{"one":{"input":true}}},"b":{"services":{"one":{"input":12}}}}'
+    filename.write_bytes(bad)
+    assert complete("invalid-value", hashlib.sha256(bad).hexdigest())[1]["fields"]["acquisition"] == "codex_shell"
+    filename.write_bytes(raw)
+    lab.rename(root / "temporarily-offline")
+    assert complete("capture", digest)[1]["archive_state"] == "pending"
+    assert tool("research_status")["pending_local"] == 1
+    filename.write_bytes(bad)
+    (root / "temporarily-offline").rename(lab)
+    assert tool("retry_research_delivery")["pending_local"] == 0
+    document = tool("inspect_research", tool_call_id="capture", view="record")
+    identifier = document["record_id"]
+    artifact = document["fields"]["artifact"]
+    expected = {"conditions": ["Control", "Trial"], "limits": project["benchmark_reports"]["fixture"]["limits"],
+                "metrics": [{"quantity": "model input", "unit": "tokens", "values": [30, 12]}]}
+    assert document["fields"]["benchmark"] == expected
+    assert document["inputs"] == [{"role": "question", "target": question}, {"role": "plan", "target": method},
+                                  {"role": "payload", "target": artifact["descriptor"]}]
+    assert artifact["sha256"] == digest
+    outcome = tool("lookup_research", query="Fixture timing benchmark", limit=1)["hits"][0]
+    assert outcome["record_id"] == identifier and outcome["benchmark"] == expected
+    assert outcome["source_record"] == artifact["descriptor"]
+    assert "cite record_id and source_record" in outcome["read_hint"]
+    assert tool("lookup_research")["records"][0]["benchmark"] == expected
+    head = cli(lab, "snapshot", "First report")
+    recovered = root / "recovered.json"
+    cli(lab, "recover", "--bytes", str(len(raw)), head, artifact["descriptor"], recovered)
+    assert recovered.read_bytes() == raw
+    project["search_head"] = head
+    config.write_text(json.dumps(settings), encoding="utf-8")
+    pinned = tool("lookup_research", query="Fixture timing benchmark", limit=1)["hits"][0]
+    assert pinned["benchmark"] == expected and pinned["source_record"] == artifact["descriptor"]
+    assert pinned["read_hint"] == outcome["read_hint"]
+    detached = root / "detached.json"
+    detached.write_text(json.dumps({"kind": "occurrence", "scope": "study", "subject": "Unlinked comparison",
+                                    "fields": {"benchmark": expected, "artifact": artifact}, "inputs": []}))
+    detached_id = cli(lab, "put", detached)
+    project["search_head"] = cli(lab, "snapshot", "Comparison without a linked report")
+    config.write_text(json.dumps(settings), encoding="utf-8")
+    unlinked = tool("lookup_research", query=detached_id, limit=1)["hits"][0]
+    assert unlinked["benchmark"] == expected and "source_record" not in unlinked and "read_hint" not in unlinked
+    with closing(sqlite3.connect(journal)) as db:
+        assert db.execute("SELECT COUNT(*) FROM entry WHERE record IS NOT NULL AND "
+                          "coalesce(json_extract(document,'$.fields.acquisition'),'')<>'codex_shell'").fetchone()[0] == 3
+        assert {row[0] for row in db.execute("SELECT event FROM entry WHERE record IS NULL")} == {
+            "tool:run:routine", "tool:run:missing-start",
+        }
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
@@ -390,4 +477,5 @@ if __name__ == "__main__":
         research_files(root / "artifact-cases")
         worktree_file(root / "worktree-case")
         interleaved_delivery(root / "interleaved-case")
-    print("PASS: invocation context, research file recovery, queued measurement upgrades and coherent interleaved receipts.")
+        benchmark_acquisition(root / "benchmark-case")
+    print("PASS: invocation context, exact artifacts, benchmark comparisons, and durable queued receipts.")

@@ -25,6 +25,18 @@
       en: {
         title: 'Naome research',
         empty: 'No research found.',
+        recordingTitle: 'Research recording',
+        destination: (project, lab) => lab ? 'Project ' + project + ' · Lab ' + lab : 'Project ' + project,
+        recording: {
+          ready: 'Recording is ready for this turn.',
+          workspace_unenrolled: 'This workspace has no research project. Enroll it before collecting evidence.',
+          turn_unbound: 'Recording is inactive for this turn. Send a new message in the enrolled workspace.',
+          lab_unselected: 'Choose a lab before collecting evidence.',
+          archive_unavailable: 'The selected archive is unavailable. Check its location before starting.',
+          hooks_partial: 'Command recording is ready. Some end-of-turn hooks are inactive.',
+          hooks_inactive: 'Recording is inactive. Review the Naome hooks in Codex Settings.',
+          hooks_unverified: 'Hook activity could not be verified. Check the Naome hooks in Codex Settings.'
+        },
         failed: 'The research could not be opened.',
         searchLimited: 'More matching research may be available.',
         receiptMatches: 'Only research saved through Codex was searched.',
@@ -45,6 +57,18 @@
       de: {
         title: 'Naome-Forschung',
         empty: 'Keine Forschungsergebnisse gefunden.',
+        recordingTitle: 'Forschungsaufzeichnung',
+        destination: (project, lab) => lab ? 'Projekt ' + project + ' · Labor ' + lab : 'Projekt ' + project,
+        recording: {
+          ready: 'Die Aufzeichnung ist für diesen Turn bereit.',
+          workspace_unenrolled: 'Diesem Arbeitsordner ist kein Forschungsprojekt zugeordnet.',
+          turn_unbound: 'Dieser Turn zeichnet nicht auf. Sende eine neue Nachricht im zugeordneten Arbeitsordner.',
+          lab_unselected: 'Wähle vor dem Versuch ein Labor aus.',
+          archive_unavailable: 'Das ausgewählte Archiv ist nicht erreichbar. Prüfe seinen Speicherort.',
+          hooks_partial: 'Die Befehlsaufzeichnung ist bereit. Ein Teil der Abschluss-Hooks ist inaktiv.',
+          hooks_inactive: 'Die Aufzeichnung ist inaktiv. Prüfe die Naome-Hooks in den Codex-Einstellungen.',
+          hooks_unverified: 'Der Zustand der Hooks ist unbekannt. Prüfe die Naome-Hooks in den Codex-Einstellungen.'
+        },
         failed: 'Die Forschung konnte nicht geöffnet werden.',
         searchLimited: 'Es kann weitere passende Forschungsergebnisse geben.',
         receiptMatches: 'Durchsucht wurde nur Forschung, die über Codex gespeichert wurde.',
@@ -177,6 +201,12 @@
       const data = result?.structuredContent;
       const meta = result?._meta;
       if (result?.isError || !data) return [];
+      if (data.view === 'recording') {
+        return [{title: labels.recordingTitle, paragraphs: [
+          data.project && labels.destination(prose(data.project), prose(data.lab)),
+          labels.recording[data.recording]
+        ].filter(Boolean)}];
+      }
       if (data.view === 'question' && Array.isArray(data.records)) {
         return questionCard(data, meta?.['naome/question-content'], labels);
       }

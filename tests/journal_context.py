@@ -54,7 +54,7 @@ def run(root, disconnected):
         invoke(env, "hook", callback)
     assert all(a != b for a, b in zip(*offsets))
     if disconnected:
-        assert value(env, "research_status", binding_token=token)["pending_local"] == 7
+        assert value(env, "research_status", binding_token=token)["pending_local"] == 6
         (root / "disconnected").rename(lab)
     token, _ = prompt(env, work, "study-chat", "after-restart")
     assert value(env, "retry_research_delivery", binding_token=token)["pending_local"] == 0
@@ -63,7 +63,7 @@ def run(root, disconnected):
     q_b, q_a = [row["record_id"] for row in recent if row["category"] == "question"]
     m_b, m_a = [row["record_id"] for row in recent if row["category"] == "method"]
     o_b, o_a = [row["record_id"] for row in recent if row["category"] == "observation"]
-    callback_id = value(env, "inspect_research", binding_token=token, tool_call_id="reading")["record_id"]
+    callback_id = value(env, "archive_tool_event", binding_token=token, tool_call_id="reading")["local_record"]
     head = cli(lab, "snapshot", "Compare delivered graph")
     for record, expected in ((m_a, {"question": q_a}), (m_b, {"question": q_b}),
                              (o_a, {"question": q_a, "plan": m_a}), (o_b, {"question": q_b, "plan": m_b}),

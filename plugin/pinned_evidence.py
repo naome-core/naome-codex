@@ -70,7 +70,7 @@ class PinnedEvidence:
                     if edge["role"] in ("target", "source-version"):
                         self.by_target[edge["target"]].add(notice)
                 try:
-                    impact = self.call("impact", self.head, notice, "--compact", "--budget", "4096")
+                    impact = self.call("impact", self.head, notice, "--budget", "4096")
                 except DeliveryError:
                     self.limited = True
                     self.retry = True

@@ -227,7 +227,8 @@ def main():
                 assert no_pin["mode"] == "lexical" and no_pin["hits"] == []
                 assert not launches.exists()
                 exact = result(token, approved, mode="semantic")
-                assert exact["head"] == head_a and exact["mode"] == "lexical" and exact["scope"] == "calibration"
+                assert exact["head"] == head_a and exact["mode"] == "exact_id" and exact["scope"] == "calibration"
+                assert exact["coverage"] == "complete" and "index_complete" not in exact
                 assert exact["hits"][0]["record_id"] == approved and exact["hits"][0]["exact_id"]
                 assert exact["hits"][0]["links"] == [{"role": "references", "target": control}]
                 assert foreign not in json.dumps(exact)
@@ -275,7 +276,7 @@ def main():
                 compact = value(env, "lookup_research", binding_token=token, query="detector")
                 assert compact["mode"] == "lexical" and compact["fallback_reason"] == "model_unavailable"
                 exact_without_model = result(token, approved)
-                assert exact_without_model["mode"] == "lexical" and "fallback_reason" not in exact_without_model
+                assert exact_without_model["mode"] == "exact_id" and "fallback_reason" not in exact_without_model
                 assert call(token, "detector", mode="semantic")["isError"]
 
                 # The paths exist, but the released CLI cannot start this as a Python executable.

@@ -1,4 +1,4 @@
-"""Compare routine hook context and verify the native records produced by both builds."""
+"""Compare routine hook context, journal content and Protocol deposits across builds."""
 
 import argparse
 import hashlib
@@ -50,16 +50,21 @@ def sample(entry, count, codec):
                 context = re.sub(r"1:[012]:[0-9a-f]{64}", fixture_id, context)
                 tokens[label] += len(codec.encode_ordinary(context))
         with closing(sqlite3.connect(journal)) as db, db:
-            events = db.execute("SELECT record FROM entry WHERE event GLOB 'tool:*' ORDER BY offset").fetchall()
-        assert len(events) == len(set(events)) == count * len(CASES) and all(row[0] for row in events)
-        head = cli(lab, "snapshot", "Verify archived hook events")
+            events = db.execute("SELECT record,document FROM entry WHERE event GLOB 'tool:*' ORDER BY offset").fetchall()
+        assert len(events) == count * len(CASES)
+        archived = [identifier for identifier, _ in events if identifier]
+        assert len(set(archived)) == len(archived)
+        head = cli(lab, "snapshot", "Verify archived hook events") if archived else None
         records = []
-        for (identifier,) in events:
-            document = cli(lab, "show", head, identifier)
-            # Separate executions have different wall-clock capture times and therefore different content IDs.
-            assert document["fields"].pop("captured_at")
+        for identifier, saved in events:
+            document = json.loads(saved)
+            document.pop("journal_only", None)
+            if identifier:
+                native = cli(lab, "show", head, identifier)
+                assert native["fields"].pop("captured_at")
+                assert native == document
             records.append(document)
-        return tokens, records
+        return tokens, records, len(archived)
 
 
 if __name__ == "__main__":
@@ -73,8 +78,9 @@ if __name__ == "__main__":
     if args.calls < 1:
         parser.error("The number of calls must be positive.")
     codec = tiktoken.get_encoding("o200k_base")
-    before, old = sample(args.baseline, args.calls, codec)
-    after, new = sample(args.candidate, args.calls, codec)
-    assert old == new, "The two builds archived different observations."
+    before, old, baseline_deposits = sample(args.baseline, args.calls, codec)
+    after, new, candidate_deposits = sample(args.candidate, args.calls, codec)
+    assert old == new, "The two builds journaled different observations."
     print(json.dumps({"verified_events_per_build": len(new), "encoding": codec.name,
-                      "baseline_context_tokens": before, "candidate_context_tokens": after}, indent=2))
+                      "baseline_context_tokens": before, "candidate_context_tokens": after,
+                      "baseline_deposits": baseline_deposits, "candidate_deposits": candidate_deposits}, indent=2))

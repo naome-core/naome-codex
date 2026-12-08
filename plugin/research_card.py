@@ -92,5 +92,5 @@ def recent_card_data(receipts):
     return records, details
 
 
-def summary_preview(summary):
-    return summary if len(summary) <= 160 else summary[:159].rstrip() + "…"
+def summary_preview(summary, limit=160):
+    return summary if len(summary) <= limit else summary[:limit - 1].rstrip() + "…"

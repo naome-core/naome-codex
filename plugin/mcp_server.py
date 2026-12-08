@@ -14,6 +14,7 @@ from evidence import (
     COVERAGE_SCHEMA, ID, KINDS, RESEARCH_FIELDS, REFUTED_ASSERTION, assertion_statement, measurement, reading_value, record_details,
     research_fields, research_inputs, workflow_fields,
 )
+from recording_status import recording_status
 from project import PROJECT, create_project
 from protocol_cli import DeliveryError
 from native_checks import NativeChecks
@@ -21,7 +22,7 @@ from research_card import (
     QUESTION_CONTENT_KEY, RECENT_DETAILS_KEY, RESOURCE, TOOL_META, ResourceNotFound, card_data, read_resource,
     recent_card_data, research_text,
 )
-from research_view import FOLLOW_UP_RESULT_LIMIT, exact_search_record, inspect_research
+from research_view import exact_search_record, inspect_research
 from study import resume_study
 
 PLUGIN_VERSION = json.loads(Path(__file__).with_name("plugin.json").read_text())["version"]
@@ -43,10 +44,11 @@ LOOKUP_FIELDS = {
               "description": "Maximum results. Defaults to one for recent records or five for a query."},
 }
 DETAIL = {"enum": ["compact", "full"], "default": "compact"}
+TOOL_CALL = {"type": "string", "minLength": 1, "maxLength": 180, "description": "Tool event in this chat and lab."}
 RECORD_FIELDS = {
     "detail": DETAIL,
     "measurement_file": {"type": "string", "description": "Workspace-relative JSON file with one scalar measurement or one paired instrument reading."},
-    "artifact_file": {**ARTIFACT_FILE, "description": "Archive an exact workspace file (up to 256 KiB) with a method, observation, or result."},
+    "artifact_file": {**ARTIFACT_FILE, "description": "Archive an exact workspace or selected research file (up to 256 KiB) with a method, observation, or result."},
     **TOKENS, **RESEARCH_FIELDS, "display": {"type": "boolean", "default": False},
     "category": {"type": "string", "enum": list(KINDS)},
     "title": {"type": "string", "maxLength": 180},
@@ -87,24 +89,27 @@ TOOLS = [
     tool("resume_research", "Continue a confirmed question from this project and lab, with an optional plan from this chat.",
          {**TOKENS, "question": {"type": "string"}, "plan": {"type": "string"}},
          ["binding_token", "question"], annotations=RECORD_ANNOTATIONS),
-    tool("lookup_research", "Read recent receipts or search an approved snapshot. Select source=codex_archive_receipts "
+    tool("lookup_research", "Read recent receipts or search an approved snapshot. When the first hit supplies every "
+         "requested value and a source_record, answer directly using record_id and source_record as citations. Inspect "
+         "only for missing or conflicting evidence or when the full record is requested. Select source=codex_archive_receipts "
          "to search confirmed Codex research in the selected lab and scope. Used automatically without a snapshot.",
          {**LOOKUP_FIELDS, "detail": DETAIL, "display": {"type": "boolean", "default": False}},
          ["binding_token"], annotations=READ_ONLY),
     tool("show_research", "Display an inline research card. An exact ID query opens the matching record card. "
-         "Browse recent receipts, search with query, or pass record_id and optionally view=question.",
-         {**LOOKUP_FIELDS, "record_id": {"type": "string"}, "view": {"enum": ["record", "question"]}},
-         ["binding_token"], _meta=TOOL_META, annotations=READ_ONLY),
-    tool("inspect_research", "Read a summary or use view=record for provenance. The question view uses the approved "
+         "Use view=recording before research to check this turn and its hooks. Without a token provide the workspace path.",
+         {**LOOKUP_FIELDS, "record_id": {"type": "string"}, "workspace": {"type": "string"},
+          "view": {"enum": ["record", "question", "recording"]}},
+         [], _meta=TOOL_META, annotations=READ_ONLY),
+    tool("inspect_research", "Read details or provenance missing from a lookup, resolve conflicting evidence, or return "
+         "an explicitly requested full record. Use view=record for full provenance. The question view uses the approved "
          "snapshot or directly linked confirmed Codex research and reports its coverage.",
          {**TOKENS, **READ_TARGET, "record_id": {"type": "string"},
-          "tool_call_id": {"type": "string", "description": "Tool event in this chat and lab."},
+          "tool_call_id": TOOL_CALL,
           "include_workflow": {"type": "boolean", "description": "In view=question, include methods, evaluations and visible revisions."},
-          "focus_result": {"type": "string", "description": "With include_workflow, rank follow-up plans for this result's remaining hypotheses."},
-          "focus_results": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": FOLLOW_UP_RESULT_LIMIT,
-                            "uniqueItems": True, "description": "With include_workflow, combine comparable results before ranking follow-up plans."},
           "view": {"enum": ["summary", "record", "question", "impact", "live_impact"], "default": "summary"}},
          ["binding_token"], annotations=READ_ONLY),
+    tool("archive_tool_event", "Archive a journaled tool event as a local Protocol record so it can be cited.",
+         {**TOKENS, "tool_call_id": TOOL_CALL}, ["binding_token", "tool_call_id"], annotations=RECORD_ANNOTATIONS),
     tool("capture_research", "Append research to the local NAOME Protocol archive for the lab bound to this turn. "
          "The archive and delivery queue are on the Codex host. Link structured designs and evaluations to their evidence.",
          RECORD_FIELDS, RECORD_REQUIRED,
@@ -159,6 +164,11 @@ def do_tool(name, arguments, search):
     if name == "create_project":
         return tool_result(create_project(bridge, arguments))
     binding = bridge.authorized(arguments.get("binding_token"))
+    if name == "show_research" and arguments.get("view") == "recording":
+        if set(arguments) - {"view", "workspace", "binding_token"}:
+            raise ValueError("Use the turn token or the current workspace for the recording status.")
+        status = recording_status(bridge, binding, arguments.get("workspace"))
+        return {**tool_result(status), "structuredContent": status}
     if not binding:
         raise ValueError(
             "The active Codex turn has no valid Naome lab token. Use the token supplied by this turn's "
@@ -200,6 +210,14 @@ def do_tool(name, arguments, search):
     destination = {"project": binding["project_name"], "lab": binding["lab_name"]}
     if name == "research_status":
         return tool_result({**destination, **bridge.status(binding)})
+    if name == "archive_tool_event":
+        call_id = arguments.get("tool_call_id")
+        if (set(arguments) != {"binding_token", "tool_call_id"} or not binding["lab"]
+                or not isinstance(call_id, str) or not 0 < len(call_id) <= 180):
+            raise ValueError("Provide a tool call ID from this chat and lab.")
+        receipt = bridge.archive_tool_event(binding, call_id)
+        receipt.pop("document")
+        return tool_result(receipt)
     if browsing and "query" not in arguments:
         limit = arguments.get("limit", 1)
         if not (arguments.keys() <= {"binding_token", "limit", "source", *READ_TARGET}
@@ -223,7 +241,8 @@ def do_tool(name, arguments, search):
         return reply
     if browsing:
         target = bridge.read_destination(binding, arguments)
-        result = search_research(bridge, target, arguments, search, for_card=show, include_links=not compact or display)
+        result = search_research(bridge, target, arguments, search, for_card=show, include_links=not compact or display,
+                                 compact=compact and not display)
         hits = result["hits"]
         if (show and len(hits) == 1 and hits[0].get("exact_id") is True
                 and hits[0]["record_id"] == arguments["query"].strip()):
@@ -310,7 +329,8 @@ def do_tool(name, arguments, search):
     scientific = research_fields(category, arguments, inputs, fields["summary"])
     scientific.update(workflow)
     if artifact:
-        scientific.update(acquisition="workspace_file" if "artifact_file" in arguments else "workspace_json",
+        scientific.update(acquisition=("research_file" if "root" in artifact else "workspace_file")
+                          if "artifact_file" in arguments else "workspace_json",
                           artifact=artifact)
     if category == "measurement":
         for edge in inputs:
@@ -344,7 +364,8 @@ def do_tool(name, arguments, search):
     replay_only = category == "claim" and (bool(readings) or cites_measurement) and assertion is None
     if bridge.pinned_by_destination:
         recheck_evidence(bridge, binding, arguments, search)
-    offset = bridge.enqueue(binding, event, category, title, {**fields, **scientific}, inputs, replay_only=replay_only, payload=payload)
+    offset, _ = bridge.enqueue(binding, event, category, title, {**fields, **scientific}, inputs,
+                               replay_only=replay_only, payload=payload)
     local = bridge.archive(binding, offset, checked_difference=checked_difference)
     document = local.pop("document")
     receipt = {"offset": offset, **destination, **local}
