@@ -5,16 +5,21 @@ import math
 import re
 
 ID = re.compile(r"1:[012]:[0-9a-f]{64}\Z")
+RECORD_ID = r"^1:0:[0-9a-f]{64}$"
+OUTCOME_CODE = r"^[a-z][a-z0-9_-]{0,31}$"
+MAX_CONTRAST_OUTCOMES = 8
+MAX_CONTRAST_HYPOTHESES = 6
 KINDS = {
     "question": "question", "hypothesis": "claim", "method": "plan",
     "observation": "occurrence", "measurement": "occurrence", "result": "derivation",
     "claim": "claim", "limitation": "occurrence", "correction": "notice",
 }
 ROLES = ("question", "plan", "claim", "occurrence", "reading", "evidence", "source-input",
-         "source-version", "target", "previous-version", "replacement-reading")
+         "source-version", "target", "previous-version", "replacement-reading", "references")
 TARGET_KINDS = {"question": {"question"}, "plan": {"plan"}, "claim": {"claim"},
                 "reading": {"occurrence"}, "occurrence": {"occurrence"}}
 SUPPORT_ROLES = {"reading", "occurrence", "evidence", "source-input"}
+CONTEXT_KINDS = {"question", "plan", "claim", "notice"}
 TEXT = {"type": "string", "minLength": 1, "maxLength": 500}
 INTEGER = {"type": "integer", "minimum": -(2**63), "maximum": 2**63 - 1}
 
@@ -41,6 +46,30 @@ MEASUREMENTS = [
     {"quantity": TEXT, "value": {"type": "number"}, "unit": TEXT},
     {"gauge": TEXT, "positions": pair(INTEGER), "mode": TEXT, "event": INTEGER, "unit": TEXT, "source": TEXT},
 ]
+DESIGN = object_schema({
+    "approach": {**TEXT, "description": "Chosen method and why it fits the question."},
+    "scope": {**TEXT, "description": "Population, corpus, formal domain, or conditions covered."},
+    "criterion": {**TEXT, "description": "What evidence would answer the question or change the conclusion."},
+    "outcome_access": {"enum": ["unseen", "seen", "unknown", "not_applicable"],
+                       "description": "Author's declaration of outcome access when writing the plan."},
+    "stopping_rule": {**TEXT, "description": "End condition or resource bound when it affects the inference."},
+    "method_reference": {**TEXT, "description": "Applicable primary method or standard, including edition when material."},
+}, ["approach", "scope", "criterion", "outcome_access"])
+EVALUATION = object_schema({
+    "outcome": {"enum": ["supported", "refuted", "inconclusive", "descriptive"]},
+    "basis": {**TEXT, "description": "How the evidence bears on the plan's criterion."},
+    "limits": {**TEXT, "description": "Material uncertainty, assumptions, or competing explanations."},
+    "next_check": {**TEXT, "description": "The smallest useful check still open, when there is one."},
+    "observed_outcome": {"type": "string", "pattern": OUTCOME_CODE, "description": "Observed code from the cited plan's contrast."},
+}, ["outcome", "basis", "limits"])
+CONTRAST = object_schema({
+    "outcomes": {"type": "object", "propertyNames": {"pattern": OUTCOME_CODE}, "additionalProperties": TEXT,
+                 "minProperties": 2, "maxProperties": MAX_CONTRAST_OUTCOMES},
+    "predictions": {"type": "object", "propertyNames": {"pattern": RECORD_ID},
+                    "minProperties": 2, "maxProperties": MAX_CONTRAST_HYPOTHESES,
+                    "additionalProperties": {"type": "array", "items": {"type": "string", "pattern": OUTCOME_CODE},
+                                             "uniqueItems": True, "minItems": 1, "maxItems": MAX_CONTRAST_OUTCOMES}},
+}, ["outcomes", "predictions"])
 RESEARCH_FIELDS = {
     "assertion": {"oneOf": [object_schema(MEASUREMENTS[0], list(MEASUREMENTS[0])),
                             object_schema({"difference_above": INTEGER, "unit": TEXT}, ["difference_above", "unit"])],
@@ -52,11 +81,118 @@ RESEARCH_FIELDS = {
     "coverage": {"$ref": "#/$defs/coverage", "description": "Affected extent of a correct-input notice."},
     "measurement": {"oneOf": [object_schema(fields, list(fields)) for fields in MEASUREMENTS],
                     "description": "Observed numeric quantity and unit, or two signed integer instrument positions."},
+    "design": {**DESIGN, "description": "Structured method record with one explicit question input."},
+    "contrast": {**CONTRAST, "description": "Optional on a design. Map outcome codes to observable definitions and each linked hypothesis ID to its possible codes."},
+    "evaluation": {**EVALUATION, "description": "Authored judgement on a result, with question, plan and evidence inputs."},
 }
 
 
 def text_field(value):
     return isinstance(value, str) and 0 < len(value.strip()) <= 500
+
+
+def has_support(inputs, documents):
+    return any(edge["role"] in SUPPORT_ROLES and documents[edge["target"]]["kind"] not in CONTEXT_KINDS
+               for edge in inputs)
+
+
+def workflow_item(value, schema):
+    if "enum" in schema:
+        return value in schema["enum"]
+    if "pattern" in schema:
+        return isinstance(value, str) and re.fullmatch(schema["pattern"], value) is not None
+    return text_field(value)
+
+
+def workflow_value(value, schema):
+    properties = schema["properties"]
+    if (isinstance(value, dict) and set(schema["required"]) <= value.keys() <= properties.keys()
+            and all(workflow_item(item, properties[key]) for key, item in value.items())):
+        return {key: item.strip() for key, item in value.items()}
+    return None
+
+
+def contrast_value(value):
+    if not isinstance(value, dict) or set(value) != {"outcomes", "predictions"}:
+        return None
+    outcomes, predictions = value["outcomes"], value["predictions"]
+    if not (isinstance(outcomes, dict) and 2 <= len(outcomes) <= MAX_CONTRAST_OUTCOMES
+            and all(re.fullmatch(OUTCOME_CODE, key) and text_field(text) for key, text in outcomes.items())
+            and isinstance(predictions, dict) and 2 <= len(predictions) <= MAX_CONTRAST_HYPOTHESES):
+        return None
+    for identifier, codes in predictions.items():
+        if not (re.fullmatch(RECORD_ID, identifier) and isinstance(codes, list)
+                and 1 <= len(codes) <= len(outcomes)
+                and all(isinstance(code, str) and code in outcomes for code in codes)
+                and len(set(codes)) == len(codes)):
+            return None
+    return {"outcomes": {key: title.strip() for key, title in outcomes.items()},
+            "predictions": {key: sorted(codes) for key, codes in predictions.items()}}
+
+
+def plan_contrast(document):
+    if document["kind"] != "plan" or workflow_value(document["fields"].get("design"), DESIGN) is None:
+        return None
+    contrast = contrast_value(document["fields"].get("contrast"))
+    claims = {edge["target"] for edge in document["inputs"] if edge["role"] == "claim"}
+    return contrast if contrast and contrast["predictions"].keys() <= claims else None
+
+
+def contrast_hypotheses(identifiers, questions, get_document):
+    for identifier in identifiers:
+        hypothesis = get_document(identifier)
+        if not hypothesis or hypothesis["kind"] != "claim" or question_targets(hypothesis) != questions:
+            return False
+    return True
+
+
+def workflow_fields(category, arguments, inputs, documents, read_hypotheses):
+    fields = {}
+    for name, kind, schema in (("design", "method", DESIGN), ("evaluation", "result", EVALUATION)):
+        if name not in arguments:
+            continue
+        if category != kind:
+            raise ValueError(f"Only a {kind} accepts {name}.")
+        value = workflow_value(arguments[name], schema)
+        if value is None:
+            raise ValueError(f"Provide a valid {name} with all required fields.")
+        fields[name] = value
+    if "contrast" in arguments:
+        if "design" not in fields:
+            raise ValueError("A contrast needs a structured method design.")
+        contrast = plan_contrast({"kind": "plan", "fields": arguments, "inputs": inputs})
+        if contrast is None:
+            raise ValueError("A contrast needs declared outcomes and predictions for at least two linked hypotheses.")
+        fields["contrast"] = contrast
+    if fields:
+        questions = {edge["target"] for edge in inputs if edge["role"] == "question"}
+        if len(questions) != 1:
+            raise ValueError("A design or evaluation needs exactly one explicit question input.")
+        if "contrast" in fields and not contrast_hypotheses(fields["contrast"]["predictions"], questions, documents.get):
+            raise ValueError("All contrast hypotheses must belong to this question.")
+        previous = [documents[edge["target"]] for edge in inputs if edge["role"] == "previous-version"]
+        if previous and (len(previous) != 1 or previous[0]["kind"] != KINDS[category]
+                         or question_targets(previous[0]) != questions):
+            raise ValueError("A previous version must be one record of the same kind for this question.")
+    if "evaluation" in fields:
+        plans = {edge["target"] for edge in inputs if edge["role"] == "plan"}
+        if len(plans) != 1 or not has_support(inputs, documents):
+            raise ValueError("An evaluation needs exactly one explicit plan and a typed evidence input.")
+        plan = documents[next(iter(plans))]
+        if question_targets(plan) != questions:
+            raise ValueError("The evaluation plan must belong to its question.")
+        if "observed_outcome" in fields["evaluation"]:
+            contrast = plan_contrast(plan)
+            if not contrast or fields["evaluation"]["observed_outcome"] not in contrast["outcomes"]:
+                raise ValueError("The observed outcome must be a code declared by the cited plan's contrast.")
+            hypotheses = read_hypotheses(contrast["predictions"])
+            if not contrast_hypotheses(contrast["predictions"], questions, hypotheses.get):
+                raise ValueError("All contrast hypotheses must belong to this question.")
+    return fields
+
+
+def question_targets(document):
+    return {edge["target"] for edge in document["inputs"] if edge["role"] == "question"}
 
 
 def signed(value):
@@ -100,9 +236,9 @@ def measurement(value):
     raise ValueError("Provide a finite measurement with quantity and unit, or a complete paired instrument reading.")
 
 
-def research_inputs(arguments, category, references):
+def research_inputs(arguments, category):
     supplied = arguments.get("inputs", [])
-    if not isinstance(supplied, list) or len(supplied) + len(references) > 12:
+    if not isinstance(supplied, list) or len(supplied) > 12:
         raise ValueError("Provide at most twelve research inputs.")
     inputs = []
     for item in supplied:
@@ -118,8 +254,6 @@ def research_inputs(arguments, category, references):
                 raise ValueError("Only source-input links accept coverage.")
             edge["qualifier"] = json.dumps(coverage(item["coverage"]), sort_keys=True, separators=(",", ":"))
         inputs.append(edge)
-    legacy_role = "target" if category == "correction" and not supplied else "references"
-    inputs.extend({"role": legacy_role, "target": target} for target in references)
     return sorted({(edge["role"], edge["target"], edge.get("qualifier", "")): edge for edge in inputs}.values(),
                   key=lambda edge: (edge["role"], edge["target"], edge.get("qualifier", "")))
 
@@ -150,7 +284,8 @@ def research_fields(category, arguments, inputs, summary):
             raise ValueError("Correction coverage requires a source-version and evidence.")
         fields["coverage"] = coverage(arguments["coverage"])
     if category in {"observation", "measurement", "result"} and not (
-        arguments["sources"] or "measurement_file" in arguments or roles.intersection(SUPPORT_ROLES | {"references"})
+        arguments["sources"] or {"measurement_file", "artifact_file"} & arguments.keys()
+        or roles.intersection(SUPPORT_ROLES | {"references"})
     ):
         raise ValueError("Observations, measurements and results need evidence references.")
     return fields
@@ -173,20 +308,18 @@ def reading_value(document):
     return measurement({k: fields[k] for k in keys if k in fields})
 
 
-def evaluate_assertion(assertion, reading):
+def scalar_agrees(assertion, reading):
     if assertion["unit"] != reading["unit"]:
         raise ValueError("The claimed unit differs from the reading.")
-    if "difference_above" in assertion:
-        if "positions" not in reading:
-            raise ValueError("A difference threshold requires paired instrument positions.")
-        before, after = reading["positions"]
-        return after - before > assertion["difference_above"]
     if reading.get("quantity") != assertion["quantity"]:
         raise ValueError("The claimed quantity differs from the reading.")
     return reading["value"] == assertion["value"]
 
 
-def checked_statement(assertion, reading):
+REFUTED_ASSERTION = "The cited measurement refutes this assertion. Inspect the reading before recording a claim."
+
+
+def assertion_statement(assertion, reading):
     if isinstance(assertion, dict) and set(assertion) == {"difference_above", "unit"}:
         if not signed(assertion["difference_above"]) or not text_field(assertion["unit"]):
             raise ValueError("A difference threshold needs a signed integer and a unit.")
@@ -196,8 +329,8 @@ def checked_statement(assertion, reading):
         if "quantity" not in assertion:
             raise ValueError("Use a quantity, value and unit for an equality claim.")
         statement = f"{assertion['quantity']} = {assertion['value']} {assertion['unit']}"
-    if not evaluate_assertion(assertion, reading):
-        raise ValueError("The cited measurement refutes this assertion. Inspect the reading before recording a claim.")
+        if not scalar_agrees(assertion, reading):
+            raise ValueError(REFUTED_ASSERTION)
     return statement
 
 

@@ -1,0 +1,25 @@
+# Documentation and scientific writing
+
+## Preserve a document in Protocol
+
+Choose what a later reader should retrieve. Give the record a searchable title and write the substantive content in its summary when it fits. Include the audience or applicability and the source edition, commit or effective date when these matter. For a document supplied as a source, use an `observation` and identify its origin in `sources`. For a document you author from evidence, use a `result` and link the actual source records. A short procedure can live entirely in the record. For a requested file, preserve its final bytes with `artifact_file` on the appropriate record as described in [Evidence operations](evidence.md).
+
+For example, to document how an instrument was calibrated, preserve the relevant manual edition and section as an observation. Record the lab's procedure as a result linked to that observation. Link a measured deviation from the manual as evidence if it affected the procedure. A later reader can retrieve the procedure by title and follow its inputs to the exact passage and reading. A study that subsequently applies the procedure can cite it from its method.
+
+For an existing repository manual or specification, keep the requested working file at its maintained path and bind the archived edition to its revision. For material beyond the plugin's file limit or disclosure permissions, record only the permitted reference or extract, its locator and what was preserved. Distinguish an archived file, an excerpt and a reference in the record. Import existing collections only when their scope and destination are authorized.
+
+To revise authored documentation, retrieve the prior edition, append a new result with a `previous-version` link and cite the changed sources. State what changed and which scope it affects. If a premise was corrected, record the source correction and follow its impact before reusing dependent conclusions. Check the confirmed record and, for exact files, its descriptor, size and digest. Use the approved snapshot when a document must be reconstructible at a particular horizon. A confirmed local write can be newer than that snapshot.
+
+## Write from the evidence
+
+Match the structure to the requested document, its audience and the method that produced each finding. A proof needs the exact proposition, definitions, assumptions and deductive steps. A statistical or computational study needs its analysis and data context. An interpretation needs passages, editions and a reasoned treatment of competing readings. A synthesis needs the search and inclusion boundaries and an account of conflicts or dependencies between sources. For health research, find the reporting guideline and any extension that apply to the study design. [EQUATOR reporting guidelines](https://equator-network.org/reporting-guidelines/)
+
+Start with the question's workflow view. For each material statement, follow the evaluation's method and evidence links. Read specific records for provenance or details the view could not include. Cite the specific source, dataset version, passage, figure input or checked object used. If a number appears in a table, figure, abstract or conclusion, match it to the same analysis, population, units and rounding. Report where the argument depends on a definition, prior work, model assumption or author's interpretation. [Joint Declaration of Data Citation Principles](https://doi.org/10.25490/a97f-egyk)
+
+Before reusing an evaluation, check its cited evidence, relevant correction notices and the view's snapshot or receipt coverage. If a correction reaches the evaluation, identify which premise or method it changes. Use the corrected evidence to reassess the finding and link the new evaluation to the previous one. If the source or applicability is still uncertain, keep that question open.
+
+Before calling results independent corroboration, follow the evidence links for each result and identify shared sources. Identify the relevant kind of independence, such as independent source witnesses, measurements, samples, or analyses. Read the underlying records and check the portions used. Two analyses can contribute distinct interpretations of the same source. Count any reused evidence once for the inference it supports. Treat unrecorded or incomplete lineage as unresolved.
+
+Describe the comparison that supports the result, the effect or finding at its observed scale, and what the evidence leaves open. Account for exclusions, deviations, contrary results and meaningful uncertainty. For mixed methods, explain how qualitative, quantitative, formal or other findings converge or conflict, with the scope of each retained.
+
+For a reproducibility claim, state what was actually checked, by whom or by which verifier, on which inputs and under which conditions. Distinguish replay with the same code and data from replication with new data. Make unresolved checks and any restrictions on source or data access visible where they affect the finding. [National Academies on reproducibility and replicability](https://www.nationalacademies.org/read/25303/chapter/3)

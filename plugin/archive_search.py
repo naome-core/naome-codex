@@ -1,17 +1,27 @@
-"""Search one approved lab inventory through the native NAOME process."""
+"""Search a scoped native inventory or confirmed Codex research receipts."""
 
 import json
 import os
+import re
 import signal
 import subprocess
 import time
 from concurrent.futures import Future, TimeoutError as ResponseTimeout
-from threading import Thread
+from heapq import nlargest
+from operator import itemgetter
 from pathlib import Path
+from threading import Thread
 
-from bridge import Bridge, DeliveryError, ID, UnsupportedArchiveLayout, archive_command, encode, unsupported_archive, wrong_cli
+from agent_view import finding_view
+from bridge import Bridge, encode
+from evidence import ID
+from journal import CONFIRMED_RESEARCH
+from journal_search import candidate_query, fold_text, indexed_rows
+from protocol_cli import DeliveryError, UnsupportedArchiveLayout, archive_command, unsupported_archive, wrong_cli
+from research_card import summary_preview
 
 MODES = ("auto", "lexical", "semantic", "hybrid")
+RECEIPT_SOURCE = "codex_archive_receipts"
 QUERY_LIMIT = 1200
 MAX_HITS = 10
 TIMEOUT = 25
@@ -19,6 +29,26 @@ INDEX_BUDGET = 32
 VECTOR_BUDGET = 5000
 RESPONSE_LIMIT = 128 * 1024
 COVERAGE = ("index_complete", "semantic_index_complete", "limited_coverage", "vector_budget_exhausted", "query_limited")
+WORD = re.compile(r"\w+")
+# Protocol 0.1.11 puts these model failures in the generic command_failed envelope.
+MODEL_ERRORS = {
+    "locate local EmbeddingGemma 2 weights",
+    "expected a local EmbeddingGemma 2 model directory",
+    "start the local EmbeddingGemma 2 Python worker",
+    "EmbeddingGemma 2 worker",
+    "EmbeddingGemma 2 worker closed or exceeded its response budget",
+    "EmbeddingGemma 2 worker timed out or closed",
+    "invalid EmbeddingGemma 2 worker response",
+    "missing EmbeddingGemma 2 fingerprint",
+    "invalid EmbeddingGemma 2 fingerprint",
+    "unexpected EmbeddingGemma 2 dimensions",
+    "this build lacks the semantic-search Cargo feature",
+}
+
+
+class SearchModelUnavailable(DeliveryError):
+    def __init__(self):
+        super().__init__("The local NAOME search model or its Python runtime is unavailable.")
 
 
 def missing_search_session(executable, directory):
@@ -136,13 +166,23 @@ class SearchSession:
                 raise ValueError("Invalid native search response.")
             if unsupported_archive(response):
                 raise UnsupportedArchiveLayout()
-            if isinstance(response.get("error"), str):
+            message = response.get("error")
+            if isinstance(message, str):
+                if (mode != "lexical" and response.get("code") == "command_failed"
+                        and message.partition(":")[0] in MODEL_ERRORS):
+                    raise SearchModelUnavailable()
                 raise DeliveryError("NAOME could not search the approved snapshot with the selected local runtime.")
             report = response["ok"]
-            if (not isinstance(report, dict) or report.get("head") != head or report.get("mode") != mode
-                    or not isinstance(report.get("hits"), list) or len(report["hits"]) > limit
-                    or any(key not in report for key in COVERAGE)):
+            if (not isinstance(report, dict) or report.get("head") != head
+                    or not isinstance(report.get("hits"), list) or len(report["hits"]) > limit):
                 raise ValueError("Unexpected native search report.")
+            if report.get("mode") == "exact_id":
+                if (not ID.fullmatch(query) or len(report["hits"]) > 1
+                        or any(not isinstance(hit, dict) or hit.get("id") != query or hit.get("exact_id") is not True
+                               for hit in report["hits"])):
+                    raise ValueError("Unexpected exact ID search result.")
+            elif report.get("mode") != mode or any(key not in report for key in COVERAGE):
+                raise ValueError("Unexpected native ranking report.")
             return report
         except TimeoutError as error:
             self.close()
@@ -153,19 +193,6 @@ class SearchSession:
             if missing_search_session(executable, directory):
                 raise DeliveryError(wrong_cli(executable)) from error
             raise DeliveryError("The local NAOME search session did not return a valid result.") from error
-
-
-def approved_snapshot(bridge, binding):
-    lab = bridge.configured_lab(binding)
-    head = lab["search_head"] if lab else None
-    if not isinstance(head, str) or not ID.fullmatch(head):
-        raise DeliveryError("The selected lab has no approved search snapshot. Configure its search_head.")
-    scope = lab["search_scope"]
-    if scope is None:
-        scope = binding["project"]
-    elif not isinstance(scope, str) or not scope.strip() or "\0" in scope:
-        raise ValueError("The selected lab's search_scope must be a nonempty Protocol scope string.")
-    return head, scope, lab["nao"] or bridge.nao
 
 
 def search_runtime(bridge):
@@ -184,72 +211,154 @@ def matches_scope(hit, scope):
             and isinstance(hit.get("id"), str) and ID.fullmatch(hit["id"]))
 
 
-def search_research(bridge, binding, arguments, session):
+def ranked_receipts(rows, phrase, terms):
+    term = next(iter(terms)) if len(terms) == 1 else None
+    whole_word = re.compile(rf"\b{re.escape(term)}\b").search if term is not None else None
+    for row in rows:
+        title, summary = fold_text(row["subject"]), fold_text(row["summary"] or "")
+        phrase_match = 2 if phrase in title else int(phrase in summary)
+        if whole_word is not None:
+            title_count = int(term in title and whole_word(title) is not None)
+            matched_terms = title_count or int(term in summary and whole_word(summary) is not None)
+        elif terms:
+            title_terms = terms.intersection(WORD.findall(title))
+            summary_terms = terms.intersection(WORD.findall(summary))
+            title_count, matched_terms = len(title_terms), len(title_terms | summary_terms)
+        else:
+            title_count = matched_terms = 0
+        if matched_terms or phrase_match:
+            rank = (matched_terms, phrase_match, title_count, row["captured_at"], row["receipt_order"])
+            yield rank, row
+
+
+def receipt_hits(bridge, binding, query, exact, limit):
+    select = (
+        "SELECT e.record, e.captured_at, json_extract(e.document,'$.kind') AS kind, "
+        "json_extract(e.document,'$.subject') AS subject, json_extract(e.document,'$.fields.summary') AS summary, e.document"
+    )
+    params = (binding["project"], binding["lab"])
+    with bridge.open() as db:
+        if exact:
+            matches = db.execute(select + CONFIRMED_RESEARCH + " AND e.record=? LIMIT 1", (*params, query)).fetchall()
+        else:
+            phrase = fold_text(query)
+            terms = set(WORD.findall(phrase))
+            match = candidate_query(phrase, terms)
+            # The maximum rowid supplies the latest receipt when multiple chats acknowledged one ID.
+            select += ", MAX(e.rowid) AS receipt_order"
+            rows = indexed_rows(db, params, select, match) if match is not None else None
+            if rows is None:
+                rows = db.execute(select + CONFIRMED_RESEARCH + " GROUP BY e.record", params)
+            matches = [row for _, row in nlargest(limit, ranked_receipts(rows, phrase, terms), key=itemgetter(0))]
+    hits = [{"record_id": row["record"], "kind": row["kind"], "subject": row["subject"],
+             "snippet": summary_preview(row["summary"] or ""), "exact_id": exact} for row in matches]
+    return hits, json.loads(matches[0]["document"]) if matches else None
+
+
+def search_research(bridge, binding, arguments, session, *, for_card=False, include_links=True, compact=False):
     query, mode, limit = arguments.get("query"), arguments.get("mode", "auto"), arguments.get("limit", 5)
-    if not (arguments.keys() <= {"binding_token", "query", "mode", "limit", "project", "lab"}
+    source = arguments.get("source")
+    if not (arguments.keys() <= {"binding_token", "query", "mode", "limit", "project", "lab", "source"}
             and isinstance(query, str) and 0 < len(query.strip()) <= QUERY_LIMIT and "\0" not in query
+            and ("source" not in arguments or source == RECEIPT_SOURCE)
             and mode in MODES and type(limit) is int and 1 <= limit <= MAX_HITS):
         raise ValueError("Invalid research search arguments.")
-    head, scope, executable = approved_snapshot(bridge, binding)
+    snapshot = bridge.configured_snapshot(binding)
+    head, scope, executable = snapshot
     bridge.require_lab(binding["lab"])
-    model, python = search_runtime(bridge)
     query = query.strip()
     exact = ID.fullmatch(query) is not None
+    if head is None or source == RECEIPT_SOURCE:
+        # Journal receipts belong only to the project scope they were written under.
+        hits, best = receipt_hits(bridge, binding, query, exact, limit) if scope == binding["project"] else ([], None)
+        if compact and best:
+            hits[0]["finding_view"] = finding_view(best["kind"], best["fields"], best["inputs"])
+        selected = recheck_read(binding, arguments, session, snapshot)
+        return {"project": selected["project_name"], "lab": selected["lab_name"], "scope": scope,
+                "source": RECEIPT_SOURCE, "mode": "lexical", "hits": hits,
+                "coverage": "limited", "limited_coverage": True}
+
+    model, python = search_runtime(bridge)
+    automatic = mode == "auto"
     if exact:
         mode = "lexical"
-    elif mode == "auto":
+    elif automatic:
         mode = "hybrid" if model else "lexical"
     if mode != "lexical" and not model:
         raise DeliveryError("Configure a local search.model to run semantic or hybrid search.")
+
+    fallback = mode != "lexical" and (
+        not Path(model).is_dir() or (python is not None and not Path(python).is_file())
+    )
+    if fallback:
+        if not automatic:
+            raise SearchModelUnavailable()
+        mode = "lexical"
     deadline = time.monotonic() + TIMEOUT
     session.connect(executable, binding, model, python)
-    report = session.find(head, scope, query, mode, limit, deadline, prepare=mode != "lexical")
+    try:
+        report = session.find(head, scope, query, mode, limit, deadline, prepare=mode != "lexical")
+    except SearchModelUnavailable:
+        if not automatic:
+            raise
+        mode, fallback = "lexical", True
+        report = session.find(head, scope, query, mode, limit, deadline)
 
     candidates = [hit for hit in report["hits"] if matches_scope(hit, scope)]
+    card_record = (for_card and exact and len(candidates) == 1
+                   and candidates[0]["id"] == query and candidates[0].get("exact_id") is True)
+    links_scoped = report.get("links_scope") == scope
     verified = {hit["id"]: True for hit in candidates}
     hits = []
     for hit in candidates:
         links = []
-        candidate_links = hit.get("links")
+        # An exact card reads the full record and verifies its links through the same snapshot.
+        candidate_links = hit.get("links") if include_links and not card_record else None
         for link in candidate_links[:8] if isinstance(candidate_links, list) else ():
             if not isinstance(link, dict) or not isinstance(link.get("role"), str):
                 continue
             target = link.get("target")
             if not isinstance(target, str) or not ID.fullmatch(target):
                 continue
-            if target not in verified:
+            # Older pinned Protocol binaries omit links_scope and need an exact scope check.
+            if not links_scoped and target not in verified:
                 lookup = session.find(head, scope, target, "lexical", 1, deadline)
                 verified[target] = any(
                     matches_scope(match, scope) and match["id"] == target and match.get("exact_id") is True
                     for match in lookup["hits"]
                 )
-            if verified[target]:
+            if links_scoped or verified[target]:
                 links.append({"role": link["role"], "target": target})
         hits.append({"record_id": hit["id"], "links": links, **{
             key: hit[key] for key in ("kind", "subject", "snippet", "location", "exact_id",
                                       "lexical_rank", "semantic_rank", "semantic_similarity") if key in hit
         }})
 
-    selected = recheck_read(binding, arguments, session, (head, scope, executable))
+    if compact and hits and hits[0]["kind"] in {"occurrence", "derivation"}:
+        best = bridge.pinned_evidence(binding).document(hits[0]["record_id"])
+        if best:
+            hits[0]["finding_view"] = finding_view(best["kind"], best["fields"], best["inputs"])
+    selected = recheck_read(binding, arguments, session, snapshot)
     coverage = "complete"
     if not exact and (report["index_complete"] is False
                       or (mode != "lexical" and report["semantic_index_complete"] is False)):
         coverage = "index_incomplete"
-    elif any(report[key] is True for key in ("limited_coverage", "vector_budget_exhausted", "query_limited")):
+    elif any(report.get(key) is True for key in ("limited_coverage", "vector_budget_exhausted", "query_limited")):
         coverage = "limited"
     return {"project": selected["project_name"], "lab": selected["lab_name"], "head": head, "scope": scope,
-            "mode": mode, "hits": hits, "coverage": coverage,
-            **{key: report[key] for key in COVERAGE}}
+            "mode": report["mode"], "hits": hits, "coverage": coverage,
+            **({"fallback_reason": "model_unavailable"} if fallback else {}),
+            **{key: report[key] for key in COVERAGE if key in report}}
 
 
 JOURNAL_ONLY = object()
 
 
-def recheck_review(bridge, binding, arguments, session):
+def recheck_evidence(bridge, binding, arguments, session):
     key = (binding["project"], binding["lab"])
-    if key not in bridge.review_snapshots:
+    if key not in bridge.pinned_by_destination:
         return recheck_read(binding, arguments, session)
-    pinned = bridge.review_snapshots[key]
+    pinned = bridge.pinned_by_destination[key]
     expected = (pinned.head, pinned.scope, pinned.executable) if pinned else JOURNAL_ONLY
     return recheck_read(binding, arguments, session, expected)
 
@@ -267,7 +376,7 @@ def recheck_read(binding, arguments, session, snapshot=None):
     if snapshot is None or (snapshot is JOURNAL_ONLY and current.configured_lab(selected)["search_head"] is None):
         return selected
     try:
-        current_snapshot = approved_snapshot(current, selected)
+        current_snapshot = current.configured_snapshot(selected)
     except (DeliveryError, ValueError):
         current_snapshot = None
     if current_snapshot != snapshot:

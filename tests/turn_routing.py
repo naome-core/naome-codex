@@ -35,7 +35,7 @@ def main():
         session = "one-codex-chat"
 
         def archive(token, title):
-            return value(env, "record_research", binding_token=token, category="hypothesis",
+            return value(env, "capture_research", binding_token=token, category="hypothesis", detail="full",
                          title=title, summary="A distinct local destination.", sources=[])
 
         def tool_event(turn, identifier):
@@ -54,7 +54,8 @@ def main():
         assert value(env, "select_lab", binding_token=b, lab="B")["lab"] == "B"
         pending = archive(b, "Evidence for B")
         assert pending["lab"] == "B" and pending["local_record"] is None and pending["pending_local"] == 1
-        assert "pending local queue" in json.dumps(tool_event("two", "deferred"))
+        assert tool_event("two", "deferred") == {}
+        assert value(env, "archive_tool_event", binding_token=b, tool_call_id="deferred")["pending_local"] == 2
         assert "before recording" in value(env, "select_lab", error=True, binding_token=b, lab="A", remember=True)
 
         a2, context = prompt(env, workspace, session, "three")
@@ -67,6 +68,8 @@ def main():
         }))
 
         removed = project["labs"].pop("B")
+        # Recovery uses the real executable directly. The failure injector is only needed while B is held.
+        settings["nao"] = str(NAO)
         config.write_text(json.dumps(settings))
         hold.unlink()
         assert tool_event("two", "unconfigured") == {}
@@ -76,27 +79,35 @@ def main():
         late = tool_event("two", "late")
         assert late == {} and tool_event("two", "late") == late
         assert value(env, "inspect_research", error=True, binding_token=a2, tool_call_id="late")
-        assert value(env, "retry_research_delivery", binding_token=a2)["chat_pending_local"] == 0
+        recovered = value(env, "retry_research_delivery", binding_token=a2)
+        assert recovered["chat_pending_local"] == 0, recovered
 
-        selected = value(env, "list_recent_research", binding_token=a2, lab="B")["records"][0]
+        selected = value(env, "lookup_research", binding_token=a2, lab="B")["records"][0]
         assert selected["title"] == "Evidence for B"
         head = cli(lab_b, "snapshot", "Archive B", "--root", selected["record_id"])
         assert cli(lab_b, "show", head, selected["record_id"])["subject"] == "Evidence for B"
-        assert value(env, "list_recent_research", binding_token=a2)["records"][0]["record_id"] == first["local_record"]
+        assert value(env, "lookup_research", binding_token=a2)["records"][0]["record_id"] == first["local_record"]
         with closing(sqlite3.connect(journal)) as db, db:
-            assert db.execute("SELECT count(*) FROM entry WHERE record IS NULL").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM entry WHERE record IS NULL").fetchone()[0] == 1
 
         del project["default_lab"]
         config.write_text(json.dumps(settings))
         unselected, context = prompt(env, workspace, session, "four")
         assert "No lab is selected" in context
-        assert "Use select_lab" in value(env, "record_research", error=True, binding_token=unselected,
+        assert "Use select_lab" in value(env, "capture_research", error=True, binding_token=unselected,
                                         category="hypothesis", title="Needs a lab", summary="No default.", sources=[])
         value(env, "select_lab", binding_token=unselected, lab="B", remember=True)
         lookup = value(env, "inspect_research", binding_token=unselected, tool_call_id="late", view="record")
         assert lookup["fields"]["codex_turn"] == "two" and lookup["lab"] == "B"
+        assert lookup["archive_state"] == "journal_only"
+        question = value(env, "capture_research", binding_token=unselected, category="question",
+                         title="Study in B", summary="Compare B readings.", sources=[])["local_record"]
+        other_chat, _ = prompt(env, workspace, "other-chat", "resume")
+        value(env, "select_lab", binding_token=other_chat, lab="A")
+        assert "selected project and lab" in value(env, "resume_research", error=True,
+                                                 binding_token=other_chat, question=question)
         _, remembered = prompt(env, workspace, session, "five")
-        assert "selected lab B" in remembered
+        assert "Selected lab B" in remembered
         print("PASS: lab routing, late events, destination retention, and local retry.")
 
 

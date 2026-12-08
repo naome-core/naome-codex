@@ -153,6 +153,48 @@ def external_intermediate(root):
     assert impact["affected_claims"] == [claim] and not impact["limited_coverage"]
 
 
+def evaluated_findings(root):
+    study = Study(root)
+    question_id = study.note("question", "Does the local register record the archive opening?")
+    question = link("question", question_id)
+    old = study.note("observation", "Original transcription", sources=["Local register, opening notices"])
+    new = study.note("observation", "Verified transcription", sources=["Local register, revised opening notices"])
+    proof = study.note("observation", "Independent transcription", sources=["Photograph of the original register"])
+    plan = study.note("method", "Compare the wording of the original entries", inputs=[question])
+    evaluation = {"outcome": "descriptive", "basis": "The passage uses the wording of a public announcement.",
+                  "limits": "The entry alone cannot establish that the opening took place."}
+
+    def result(title, evidence, *, method=plan, previous=None):
+        inputs = [question, link("plan", method), evidence]
+        if previous:
+            inputs.append(link("previous-version", previous))
+        return study.note("result", title, inputs=inputs, evaluation=evaluation)
+
+    affected = result("Finding based on the first rows", link("source-input", old, coverage=extent(0, 3)))
+    disjoint = result("Finding based on later rows", link("source-input", old, coverage=extent(3, 5)))
+    unknown = result("Finding with no recorded row bounds", link("evidence", old))
+    downstream = result("Synthesis using the first finding", link("evidence", affected))
+    successor = result("Finding reassessed using the revised reading", link("evidence", new), previous=affected)
+    def rows():
+        graph = study.call("inspect_research", record_id=question_id, view="question", include_workflow=True)
+        return {row["record_id"]: row for row in graph["records"]}
+
+    before = cli(study.lab, "snapshot", "Before correcting the transcription")
+    corrected = study.note("correction", "The first two rows were miscopied", coverage=extent(0, 2),
+                           inputs=[link("source-version", old), link("evidence", proof)])
+    assert rows()[affected]["evaluation"] == evaluation
+    study.configure(before)
+    assert rows()[affected]["revised_by"] == [successor]
+    study.configure(cli(study.lab, "snapshot", "After correcting the transcription"))
+    impact = study.inspect(corrected, "impact")
+    assert affected in impact["by_kind"]["derivation"]
+    assert disjoint in impact["outside_scope"]["derivation"]
+    by_id = rows()
+    for identifier in (affected, disjoint, unknown, downstream, successor):
+        assert by_id[identifier]["evaluation"] == evaluation
+    assert by_id[affected]["revised_by"] == [successor]
+
+
 def deferred_claims(root):
     study = Study(root)
     log = study.note("observation", "Uncorrected log", sources=["Test instrument"])
@@ -177,7 +219,7 @@ def deferred_claims(root):
 
 
 if __name__ == "__main__":
-    for scenario in (external_correction, corrected_justification, external_intermediate, deferred_claims):
+    for scenario in (external_correction, corrected_justification, external_intermediate, evaluated_findings, deferred_claims):
         with tempfile.TemporaryDirectory() as tmp:
             scenario(Path(tmp))
         print("PASS:", scenario.__name__)

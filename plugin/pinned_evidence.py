@@ -1,18 +1,17 @@
-"""Read correction evidence at one approved Protocol snapshot for one request."""
+"""Read scoped evidence at one approved Protocol snapshot for one request."""
 
 import time
 from collections import defaultdict
 
-from archive_search import approved_snapshot
-from bridge import DeliveryError
 from evidence import ID
+from protocol_cli import DeliveryError
 
 
 class PinnedEvidence:
-    def __init__(self, bridge, binding):
+    def __init__(self, bridge, lab, snapshot):
         self.bridge = bridge
-        self.lab = binding["lab"]
-        self.head, self.scope, self.executable = approved_snapshot(bridge, binding)
+        self.lab = lab
+        self.head, self.scope, self.executable = snapshot
         self.documents = {}
         self.by_record = defaultdict(set)
         self.by_target = defaultdict(set)
@@ -71,7 +70,7 @@ class PinnedEvidence:
                     if edge["role"] in ("target", "source-version"):
                         self.by_target[edge["target"]].add(notice)
                 try:
-                    impact = self.call("impact", self.head, notice, "--compact", "--budget", "4096")
+                    impact = self.call("impact", self.head, notice, "--budget", "4096")
                 except DeliveryError:
                     self.limited = True
                     self.retry = True

@@ -47,3 +47,7 @@ def named_lab(labs, name):
     if not isinstance(name, str) or name.casefold() not in labs:
         raise ValueError("The specified lab is not enrolled in this project.")
     return labs[name.casefold()]
+
+
+def lab_at(labs, path):
+    return next((lab for lab in labs.values() if lab["path"] == path), None)

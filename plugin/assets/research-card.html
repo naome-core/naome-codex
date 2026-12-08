@@ -25,9 +25,25 @@
       en: {
         title: 'Naome research',
         empty: 'No research found.',
+        recordingTitle: 'Research recording',
+        destination: (project, lab) => lab ? 'Project ' + project + ' · Lab ' + lab : 'Project ' + project,
+        recording: {
+          ready: 'Recording is ready for this turn.',
+          workspace_unenrolled: 'This workspace has no research project. Enroll it before collecting evidence.',
+          turn_unbound: 'Recording is inactive for this turn. Send a new message in the enrolled workspace.',
+          lab_unselected: 'Choose a lab before collecting evidence.',
+          archive_unavailable: 'The selected archive is unavailable. Check its location before starting.',
+          hooks_partial: 'Command recording is ready. Some end-of-turn hooks are inactive.',
+          hooks_inactive: 'Recording is inactive. Review the Naome hooks in Codex Settings.',
+          hooks_unverified: 'Hook activity could not be verified. Check the Naome hooks in Codex Settings.'
+        },
         failed: 'The research could not be opened.',
         searchLimited: 'More matching research may be available.',
+        receiptMatches: 'Only research saved through Codex was searched.',
+        receiptEmpty: 'No matches in research saved through Codex.',
         questionLimited: 'Some research is unavailable in this overview.',
+        questionReceipts: 'This overview includes only directly linked research saved through Codex.',
+        keywordFallback: 'The search used keywords because semantic search was unavailable.',
         claimOpen: 'This claim still needs review.',
         claimRefuted: 'The available measurement contradicts this claim.',
         tasks: 'Earlier assessments left these points open.',
@@ -41,9 +57,25 @@
       de: {
         title: 'Naome-Forschung',
         empty: 'Keine Forschungsergebnisse gefunden.',
+        recordingTitle: 'Forschungsaufzeichnung',
+        destination: (project, lab) => lab ? 'Projekt ' + project + ' · Labor ' + lab : 'Projekt ' + project,
+        recording: {
+          ready: 'Die Aufzeichnung ist für diesen Turn bereit.',
+          workspace_unenrolled: 'Diesem Arbeitsordner ist kein Forschungsprojekt zugeordnet.',
+          turn_unbound: 'Dieser Turn zeichnet nicht auf. Sende eine neue Nachricht im zugeordneten Arbeitsordner.',
+          lab_unselected: 'Wähle vor dem Versuch ein Labor aus.',
+          archive_unavailable: 'Das ausgewählte Archiv ist nicht erreichbar. Prüfe seinen Speicherort.',
+          hooks_partial: 'Die Befehlsaufzeichnung ist bereit. Ein Teil der Abschluss-Hooks ist inaktiv.',
+          hooks_inactive: 'Die Aufzeichnung ist inaktiv. Prüfe die Naome-Hooks in den Codex-Einstellungen.',
+          hooks_unverified: 'Der Zustand der Hooks ist unbekannt. Prüfe die Naome-Hooks in den Codex-Einstellungen.'
+        },
         failed: 'Die Forschung konnte nicht geöffnet werden.',
         searchLimited: 'Es kann weitere passende Forschungsergebnisse geben.',
+        receiptMatches: 'Durchsucht wurde nur Forschung, die über Codex gespeichert wurde.',
+        receiptEmpty: 'Keine Treffer in der über Codex gespeicherten Forschung.',
         questionLimited: 'Ein Teil der Forschung ist in dieser Übersicht nicht verfügbar.',
+        questionReceipts: 'Die Übersicht enthält direkt verknüpfte Forschung, die über Codex gespeichert wurde.',
+        keywordFallback: 'Die semantische Suche war nicht verfügbar. Gesucht wurde nach Stichwörtern.',
         claimOpen: 'Diese Aussage muss noch geprüft werden.',
         claimRefuted: 'Der vorliegende Messwert widerspricht dieser Aussage.',
         tasks: 'Aus früheren Bewertungen sind noch Punkte offen.',
@@ -169,6 +201,12 @@
       const data = result?.structuredContent;
       const meta = result?._meta;
       if (result?.isError || !data) return [];
+      if (data.view === 'recording') {
+        return [{title: labels.recordingTitle, paragraphs: [
+          data.project && labels.destination(prose(data.project), prose(data.lab)),
+          labels.recording[data.recording]
+        ].filter(Boolean)}];
+      }
       if (data.view === 'question' && Array.isArray(data.records)) {
         return questionCard(data, meta?.['naome/question-content'], labels);
       }
@@ -210,13 +248,19 @@
       const data = currentResult?.structuredContent;
       const cards = cardEntries(currentResult, labels).filter(entry => entry.title || entry.paragraphs.length);
       records.replaceChildren(...cards.map(makeCard));
+      const limitedSearch = ['index_incomplete', 'limited'].includes(data?.coverage)
+        || data?.limited_coverage || data?.vector_budget_exhausted || data?.query_limited;
       let message = '';
       if (currentResult?.isError) {
         if (data?.display_error) message = labels.failed;
       } else if (data?.view === 'question' && data.limited_coverage) {
-        message = labels.questionLimited;
-      } else if (Array.isArray(data?.hits) && (['index_incomplete', 'limited'].includes(data.coverage)
-          || data.limited_coverage || data.vector_budget_exhausted || data.query_limited)) {
+        message = data.source === 'codex_archive_receipts' ? labels.questionReceipts : labels.questionLimited;
+      } else if (Array.isArray(data?.hits) && data.source === 'codex_archive_receipts') {
+        message = cards.length ? labels.receiptMatches : labels.receiptEmpty;
+      } else if (Array.isArray(data?.hits) && data.fallback_reason === 'model_unavailable') {
+        message = [cards.length ? '' : labels.empty, labels.keywordFallback, limitedSearch ? labels.searchLimited : '']
+          .filter(Boolean).join(' ');
+      } else if (Array.isArray(data?.hits) && limitedSearch) {
         message = labels.searchLimited;
       } else if (data && !cards.length) {
         message = labels.empty;

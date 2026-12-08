@@ -3,12 +3,116 @@
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
-from integration import ENTRY, NAO, RELEASE, cli, initialize, instrument_cli, value
+from integration import ENTRY, NAO, RELEASE, cli, initialize, instrument_cli, prompt, value
+
+
+def scoped_link_reads(env, token, lab, head, approved, control):
+    source = Path(env["NAOME_CODEX_CONFIG"])
+    config = source.with_name("counted-search.json")
+    settings = json.loads(source.read_text())
+    settings["nao"] = str(NAO)
+    config.write_text(json.dumps(settings))
+    script = """
+import json
+import sys
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from archive_search import SearchSession
+from mcp_server import dispatch
+
+token, approved = sys.argv[2:]
+with SearchSession() as session, patch.object(session, 'find', wraps=session.find) as calls:
+    def lookup(**options):
+        reply = dispatch({'method': 'tools/call', 'params': {'name': 'lookup_research',
+                          'arguments': {'binding_token': token, 'query': approved, **options}}}, session)
+        assert not reply['isError'], reply
+        return json.loads(reply['content'][0]['text'])['hits'][0]
+    compact = lookup()
+    short_count = calls.call_count
+    calls.reset_mock()
+    full = lookup(detail='full')
+    print(json.dumps([short_count, calls.call_count, compact, full]))
+"""
+    raw = subprocess.check_output([sys.executable, "-c", script, str(ENTRY.parent), token, approved],
+                                  env={**env, "NAOME_CODEX_CONFIG": str(config)}, encoding="utf-8", timeout=30)
+    short_count, full_count, compact, full = json.loads(raw)
+    native = cli(lab, "find", approved, "--head", head, "--scope", "calibration", "--mode", "lexical")
+    assert short_count == 1
+    assert full_count == (1 if native.get("links_scope") == "calibration" else 3), (native, full_count)
+    assert all(full[key] == value for key, value in compact.items()) and "links" not in compact
+    assert full["links"] == [{"role": "references", "target": control}]
+
+
+def journal_keywords():
+    with tempfile.TemporaryDirectory(prefix="naome-codex-journal-search-") as directory:
+        root = Path(directory).resolve()
+        lab, workspace, foreign_workspace = (root / name for name in ("lab", "workspace", "foreign"))
+        workspace.mkdir()
+        foreign_workspace.mkdir()
+        initialize(lab)
+        config = root / "config.json"
+        config.write_text(json.dumps({"nao": str(NAO), "projects": {
+            "study": {"workspace": str(workspace), "lab": str(lab)},
+            "foreign": {"workspace": str(foreign_workspace), "lab": str(lab)},
+        }}), encoding="utf-8")
+        env = dict(os.environ, NAOME_CODEX_CONFIG=str(config), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
+        token, _ = prompt(env, workspace, "journal-keywords", "first")
+        other, _ = prompt(env, foreign_workspace, "foreign-keywords", "first")
+
+        def capture(title, summary, binding=token):
+            return value(env, "capture_research", binding_token=binding, category="method",
+                         title=title, summary=summary, sources=[])["local_record"]
+
+        original = capture("Stra\u00dfe under investigation", "Thermal conditions and \u00d6l.")
+        isolated = capture("Independent control", "The study used a different fixture.")
+        foreign = capture("Stra\u00dfe from another project", "Thermal data from \u00d6l.", binding=other)
+        # Older receipts may outnumber an indexing batch. A match after that batch is still visible.
+        with closing(sqlite3.connect(env["NAOME_CODEX_STATE"])) as db, db:
+            session, offset, document = db.execute(
+                "SELECT session,offset,document FROM entry WHERE record=?", (isolated,),
+            ).fetchone()
+            db.executemany("INSERT INTO entry(session,offset,event,document,record) VALUES(?,?,?,?,?)",
+                           ((session, offset + i, f"research:background-{i}", document, f"1:0:{i:064x}")
+                            for i in range(1, 2100)))
+        last_batch = capture("Quartz confirmation", "A later receipt.")
+        legacy = root / "legacy.sqlite"
+        with closing(sqlite3.connect(env["NAOME_CODEX_STATE"])) as source, closing(sqlite3.connect(legacy)) as dest:
+            source.backup(dest)
+            dest.execute("DROP INDEX entry_research_receipts")
+
+        def ids(query, binding=token):
+            report = value(env, "lookup_research", binding_token=binding, query=query)
+            assert report["source"] == "codex_archive_receipts" and report["limited_coverage"]
+            return [hit["record_id"] for hit in report["hits"]]
+
+        old_report = value({**env, "NAOME_CODEX_STATE": str(legacy)}, "lookup_research", binding_token=token, query="quartz")
+        assert [hit["record_id"] for hit in old_report["hits"]] == ids("quartz") == [last_batch]
+        assert ids("STRASSE") == [original]
+        assert ids("THERM") == [original]          # Phrase fragments retain their previous matches.
+        assert ids("o\u0308l") == [original]        # Short, canonically equivalent text uses the same ranking.
+        assert ids("\u00d6L", other) == [foreign]
+        assert ids('\"...\"') == []                # Punctuation is quoted before reaching MATCH.
+        assert ids("STRASSE", other) == [foreign]
+        later = capture("Another Stra\u00dfe", "Recorded after the first search.")
+        assert ids("Stra\u00dfe") == [later, original]
+        whole = capture("Ring sample", "A complete token.")
+        fragment = capture("Ringed sample", "A phrase fragment.")
+        assert ids("ring") == [whole, fragment]
+        assert ids(isolated) == [isolated]
+        with closing(sqlite3.connect(env["NAOME_CODEX_STATE"])) as db, db:
+            db.execute("UPDATE entry SET document=json_set(document,'$.subject','Sapphire confirmation') WHERE record=?",
+                       (last_batch,))
+            db.execute("DELETE FROM entry WHERE record=?", (later,))
+        assert ids("sapphire") == [last_batch] and ids("quartz") == []
+        assert ids("Stra\u00dfe") == [original]
+    print("PASS: confirmed journal search preserves Unicode, phrase fragments, project isolation, and new writes.")
 
 
 def main():
@@ -90,7 +194,8 @@ def main():
                 launch_dir.rmdir()
             def call(token, query, **extra):
                 server.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                    "name": "search_research", "arguments": {"binding_token": token, "query": query, **extra},
+                    "name": "lookup_research", "arguments": {"binding_token": token, "query": query,
+                                                               "display": True, "detail": "full", **extra},
                 }}) + "\n")
                 server.stdin.flush()
                 return json.loads(server.stdout.readline())["result"]
@@ -99,7 +204,7 @@ def main():
                 reply = call(token, query, **extra)
                 assert not reply["isError"], reply
                 report = json.loads(reply["content"][0]["text"])
-                if report["hits"] or report.get("coverage") in {"index_incomplete", "limited"}:
+                if report["hits"] or report["coverage"] != "complete":
                     assert reply["structuredContent"] == report and "_meta" not in reply
                 else:
                     assert "structuredContent" not in reply
@@ -118,12 +223,16 @@ def main():
                 configure()
                 assert call(token, "detector", head=newer_head)["isError"]
                 assert call(token, "detector", mode="semantic")["isError"]
+                no_pin = result(token, only_b, lab="B", mode="semantic")
+                assert no_pin["mode"] == "lexical" and no_pin["hits"] == []
                 assert not launches.exists()
                 exact = result(token, approved, mode="semantic")
-                assert exact["head"] == head_a and exact["mode"] == "lexical" and exact["scope"] == "calibration"
+                assert exact["head"] == head_a and exact["mode"] == "exact_id" and exact["scope"] == "calibration"
+                assert exact["coverage"] == "complete" and "index_complete" not in exact
                 assert exact["hits"][0]["record_id"] == approved and exact["hits"][0]["exact_id"]
                 assert exact["hits"][0]["links"] == [{"role": "references", "target": control}]
                 assert foreign not in json.dumps(exact)
+                scoped_link_reads(env, token, lab_a, head_a, approved, control)
                 assert result(token, foreign)["hits"] == []
                 assert result(token, newer)["hits"] == []
                 assert call(token, foreign, scope="another-project")["isError"]
@@ -159,6 +268,41 @@ def main():
                 assert lexical["hits"][0]["record_id"] == approved
                 assert len(launches.read_text().splitlines()) == 1
 
+                settings["search"] = {"model": str(root / "absent-checkpoint")}
+                configure()
+                fallback = result(token, "detector")
+                assert fallback["mode"] == "lexical" and fallback["fallback_reason"] == "model_unavailable"
+                assert fallback["head"] == head_a and fallback["hits"] == lexical["hits"]
+                compact = value(env, "lookup_research", binding_token=token, query="detector")
+                assert compact["mode"] == "lexical" and compact["fallback_reason"] == "model_unavailable"
+                exact_without_model = result(token, approved)
+                assert exact_without_model["mode"] == "exact_id" and "fallback_reason" not in exact_without_model
+                assert call(token, "detector", mode="semantic")["isError"]
+
+                # The paths exist, but the released CLI cannot start this as a Python executable.
+                checkpoint = root / "checkpoint"
+                checkpoint.mkdir()
+                python = root / "unusable.exe"
+                python.write_bytes(b"not an executable")
+                settings["search"] = {"model": str(checkpoint), "python": str(python)}
+                configure()
+                fallback = result(token, "detector")
+                assert fallback["hits"] == lexical["hits"] and fallback["fallback_reason"] == "model_unavailable"
+                worker = launches.read_text()
+                explicit = call(token, "detector", mode="hybrid")
+                assert explicit["isError"] and "search model or its Python runtime" in explicit["content"][0]["text"]
+                assert "structuredContent" not in explicit
+                assert launches.read_text() == worker
+                # An unavailable approved head stays an error even when the model also fails.
+                lab_a_settings["search_head"] = "1:0:" + "f" * 64
+                configure()
+                rejected = call(token, "detector")
+                assert rejected["isError"] and "structuredContent" not in rejected
+                assert approved not in json.dumps(rejected)
+                lab_a_settings["search_head"] = head_a
+                del settings["search"]
+                configure()
+
                 model = os.environ.get("NAOME_TEST_SEARCH_MODEL")
                 if model:
                     settings["search"] = {"model": model}
@@ -173,11 +317,16 @@ def main():
                     native_worker = launches.read_text()
                     hybrid = result(token, "detector drift")
                     assert hybrid["mode"] == "hybrid" and hybrid["hits"][0]["record_id"] == approved
+                    assert "fallback_reason" not in hybrid
                     assert launches.read_text() == native_worker
                     print("PASS: an offline German paraphrase and hybrid query found the approved result.")
+                    del settings["search"]
 
-                assert call(token, only_b, lab="B")["isError"]
                 lab_settings = settings["projects"]["calibration"]["labs"]["B"]
+                lab_settings["search_head"] = ""
+                configure()
+                assert "search_head" in call(token, only_b, lab="B")["content"][0]["text"]
+                assert call(token, only_b, lab="B")["isError"]
                 lab_settings.update(search_head=head_b, search_scope=study_scope)
                 for setting in ("search_head", "search_scope"):
                     configure()
@@ -214,3 +363,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    journal_keywords()
