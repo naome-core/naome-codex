@@ -172,9 +172,10 @@ def exercise(root):
     assert lab.cli("show", lab.snapshot(), event["local_record"])["fields"]["acquisition"] == "git_blob"
 
 
-def peer_readback(root):
+def peer_readback(root, newline=b"\n"):
     lab = Lab(root, "origin")
-    (lab.workspace / "bench.txt").write_text("Approved for series D only.\n")
+    contents = b"Approved for series D only." + newline
+    (lab.workspace / "bench.txt").write_bytes(contents)
     saved = lab.tool("record_finding", **FINDING, artifacts=["bench.txt"])
     peer = root / "reader"
     peer.mkdir()
@@ -192,18 +193,18 @@ def peer_readback(root):
     source = dict(project=hit["project"], lab=hit["lab"], head=hit["evidence_head"],
                   record_id=hit["artifacts"][0]["record_id"])
     shared = read(**source)
-    assert shared["content"] == "Approved for series D only.\n"
+    assert shared["content"] == contents.decode("utf-8")
     # A head can cover several projects. Check the occurrence's actual scope
     # even when the caller supplies no project or lab labels.
     pinned = {key: source[key] for key in ("head", "record_id")}
     original = lab.tool("inspect_research", view="artifact", project_only=True, **pinned)
     assert original["payload_sha256_verified"] and original["content"] == shared["content"]
     request = dict(operation="recover", head=source["head"], parts=[source["record_id"]],
-                   expected_sha256=sha(original["content"].encode()), file="copy.txt")
+                   expected_sha256=sha(contents), file="copy.txt")
     for filters in ({}, {"project_only": True}, {"project_only": True, "project": "origin"}, {"project": "reader"}):
         assert value(lab.env, "exchange_research", meta=meta, error=True, **request, **filters)
     restored = value(lab.env, "exchange_research", meta=meta, project="origin", **request)
-    assert Path(restored["file"]).read_text() == shared["content"]
+    assert Path(restored["file"]).read_bytes() == contents
     assert "scope" in read(error=True, project_only=True, **pinned)
     assert read(error=True, project_only=True, **source)
     assert read(error=True, project_only=1, **pinned)
@@ -518,5 +519,6 @@ if __name__ == "__main__":
         method_inputs(root / "method")
         comparison_files(root / "comparison")
         peer_readback(root / "peer")
+        peer_readback(root / "peer-crlf", b"\r\n")
         pending_sources(root / "pending")
         print("PASS: committed and working files, exact excerpts, frame bytes, corrections and offline recovery.")

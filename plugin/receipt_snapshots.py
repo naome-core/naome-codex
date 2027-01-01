@@ -22,13 +22,14 @@ def seal(bridge, lab, records, deadline, *, max_bytes=MAX_BYTES, max_steps=MAX_S
     if not records or not all(isinstance(record, str) and ID.fullmatch(record) for record in records):
         raise DeliveryError("A receipt snapshot requires confirmed record IDs.")
     check_configuration(bridge)
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
+    if time.monotonic() >= deadline:
         raise DeliveryError("No time remained to seal the evidence.")
     roots = [arg for record in records for arg in ("--root", record)]
+    # The batch deadline controls when a snapshot may start. Once started, the
+    # write uses the normal CLI timeout so a short batch remainder cannot cut it off.
     return bridge.call(lab["path"], "snapshot", "Codex evidence", *roots,
                        "--max-bytes", str(max_bytes), "--max-steps", str(max_steps),
-                       executable=lab["nao"], timeout=remaining)
+                       executable=lab["nao"])
 
 
 def group_receipts(bridge, db, binding, lab, deadline):
