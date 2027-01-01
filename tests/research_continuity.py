@@ -24,7 +24,7 @@ def targets(document, role):
 
 
 def incremental(lab):
-    (lab.workspace / "counts.csv").write_text(DATA)
+    (lab.workspace / "counts.csv").write_bytes(DATA.encode("utf-8"))
     def save(**fields):
         return lab.tool("record_finding", **fields)
 
@@ -106,14 +106,15 @@ def incremental(lab):
 
 
 def supplements(lab):
-    (lab.workspace / "counts.csv").write_text(DATA)
+    csv = DATA.replace("\n", "\r\n")
+    (lab.workspace / "counts.csv").write_bytes(csv.encode("utf-8"))
     first = lab.tool("record_finding", stage="observation", detail="full", **OBSERVATION)
     reading = first["local_record"]
     original = lab.cli("show", first["evidence_head"], reading)
     (lab.workspace / "counts.csv").unlink()
     lab.start("conclusion")
     notes = "No further observations were made.\n"
-    (lab.workspace / "handover.txt").write_text(notes)
+    (lab.workspace / "handover.txt").write_bytes(notes.encode("utf-8"))
     finish = dict(title="Rate after handover", continue_from=reading, artifacts=["handover.txt"], **RESULT)
     report = lab.tool("record_finding", detail="full", **finish)
     assert lab.tool("record_finding", **finish)["local_record"] == report["local_record"]
@@ -131,7 +132,7 @@ def supplements(lab):
         assert item["record_id"] == files[item["file"]]
         assert (item.get("attached_to") == "result") == (item["file"] == "handover.txt")
         restored = lab.tool("inspect_research", view="artifact", record_id=item["record_id"], head=head)
-        assert restored["content"] == (notes if item["file"] == "handover.txt" else DATA)
+        assert restored["content"] == (notes if item["file"] == "handover.txt" else csv)
     assert len(found["artifacts"]) == 2
     lab.capture("correction", title="Wrong handover", summary="Another observation is available.",
                 sources=["Observer log"], inputs=[{"role": "target", "target": files["handover.txt"]}])
@@ -432,7 +433,7 @@ def measurement_checks(lab):
 
 
 def recover(lab):
-    (lab.workspace / "counts.csv").write_text(DATA)
+    (lab.workspace / "counts.csv").write_bytes(DATA.encode("utf-8"))
     lab.path.rename(lab.root / "offline")
     pending = lab.tool("record_finding", stage="observation", **OBSERVATION)
     assert not pending["local_record"] and pending["pending_local"] == 4 and pending["local_retry"]
