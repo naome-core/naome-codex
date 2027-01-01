@@ -25,9 +25,23 @@ def linked_sources(root):
         (profile.work / "source.bin").write_bytes(source)
         approved.append(hashlib.sha256(source).hexdigest())
         profile.edit(settings)
-        saved = profile.save(f"author-{i}", f"Position {i}.", references=records[-1:],
-                             artifacts=[{"file": "source.bin", "split": True}])
-        assert saved["local_record"] and not saved["pending_local"]
+        chat = f"author-{i}"
+        fields = dict(references=records[-1:], artifacts=[{"file": "source.bin", "split": True}])
+        saved = profile.save(chat, f"Position {i}.", **fields)
+        if saved["pending_local"] or (saved["local_record"] and not saved.get("evidence_head")):
+            # Delivery may outlast one call. Finish this chat's existing queue before reading its receipt.
+            for _ in range(3):
+                progress = profile.retry(chat)
+                assert "local_rejection" not in progress, progress.keys()
+                if not progress["pending_local"] and not progress.get("pending_snapshots"):
+                    break
+            assert progress["local_record"] and not progress["pending_local"] and not progress.get("pending_snapshots"), (
+                progress["pending_local"], progress.get("pending_snapshots"), progress.keys()
+            )
+            assert saved["local_record"] in (None, progress["local_record"])
+            saved = profile.save(chat, f"Position {i}.", **fields)
+            assert saved["local_record"] == progress["local_record"]
+        assert saved["local_record"] and not saved["pending_local"], (saved["pending_local"], saved.keys())
         assert saved.get("evidence_head") and "snapshot_error" not in saved, saved.keys()
         records.append(saved["local_record"])
     result = profile.lookup("reader", limit=10)
