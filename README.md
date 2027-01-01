@@ -1,6 +1,6 @@
 # NAOME Codex
 
-**This draft uses the local release candidate for [NAOME Protocol 0.1.21](https://github.com/naome-core/naome-protocol/commit/9619f738967fb2315603d747a7a9e720616bb5d5), tree `078dd10a4312ecedf0cbdc651583c18876beb517`.** The current artifact pin covers macOS ARM64. Linux and Windows packages for this exact revision are pending. Use the matching offline package in an isolated profile. Release qualification requires exact published platform assets and tests for those assets. See the [Protocol draft](https://github.com/naome-core/naome-protocol/pull/39).
+**This draft uses the local release candidate for [NAOME Protocol 0.1.21](https://github.com/naome-core/naome-protocol/commit/d8aecb834e1c6f53d8294025274ba6fa869d8768), tree `1e6989d9aaa4e49b2a4f03d5ed6a6d6fb91d63e9`.** The current artifact pin covers macOS ARM64. Linux and Windows packages for this exact revision are pending. Use the matching offline package in an isolated profile. Release qualification requires exact published platform assets and tests for those assets. See the [Protocol draft](https://github.com/naome-core/naome-protocol/pull/39).
 
 Before Protocol 1.0.0, releases do not promise backward compatibility or built-in migration. Keep incompatible archives and journals untouched with their matching reader. For new evidence, start a separate local profile or configure separate paths for both the configuration and the journal. This adapter does not migrate files, redirect pending entries or change permissions to make an older lab usable.
 

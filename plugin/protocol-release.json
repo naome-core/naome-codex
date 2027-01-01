@@ -1,10 +1,10 @@
 {
-  "commit": "9619f738967fb2315603d747a7a9e720616bb5d5",
+  "commit": "d8aecb834e1c6f53d8294025274ba6fa869d8768",
   "protocol_version": "0.1.21",
-  "specification_id": "1:1:d6167cfc8c3c9a9c1e5e88c48137bfff8b2714aa1e314b771e2b4ca741c56547",
+  "specification_id": "1:1:bfd032bec41405f20ed41759abdf32977658d4294b68f1f2ab4478702286f9e8",
   "profile": "1:1:48cbf2fa3d839164400f6baf3618033b5ab740a5a0d7a868a7ff347207b29546",
   "executables": {
-    "aarch64-apple-darwin": "aaec8ab95b46cb83e9925c383b65d2348bdb859fae2b6649c2e04254ac2d7cc0"
+    "aarch64-apple-darwin": "dfeeb5b885200d8e6ea3dc80b408fb74ad327f5b8cc1cbae343f015bf0933b62"
   },
-  "macos_arm64_sha256": "dd787ebb1b728591209ac8e00380b3e24d5ae32fa23070ee35d81e786a163191"
+  "macos_arm64_sha256": "aa9474454adf70427b1f6095177790e02498b2d8d81a7d881dbb64a8ee8aecd8"
 }
