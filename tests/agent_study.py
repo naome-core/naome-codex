@@ -139,6 +139,104 @@ def transfer(root):
     assert prior["notices"] == []
 
 
+def typed_computation_handoff(root):
+    lab = Lab(root, scope="timing")
+    example = pulse_example(lab)["example"]
+    study = example["study"]
+    study["definitions"]["seconds"] = {
+        "title": "Pulse seconds",
+        "definition": {"type": "unit", "symbol": "s", "factor": [1000, 1]},
+        "inputs": [["quantity", "elapsed"]],
+    }
+    study["policy"]["definitions"].append("seconds")
+    requested = {"record_id": "value", "unit": "seconds"}
+    # A bad name is rejected before recording any part of the study.
+    before = lab.cli("status")
+    study["compute"] = [{**requested, "unit": "unknown"}]
+    assert "Unknown study input" in lab.tool("capture_research", **example, error=True)
+    assert lab.cli("status") == before
+
+    study["compute"] = ["value", requested]
+    run = lab.tool("capture_research", **example)
+    assert run["complete"], run
+    ids = run["ids"]
+    plain, converted = run["computations"]
+    assert plain["record_id"] == converted["record_id"] == ids["value"]
+    assert plain["value"]["value"] == [4, 1]
+    assert converted["value"]["value"] == [1, 250] and converted["value"]["unit"] == ids["seconds"]
+    references = [{"record_id": ids["value"], "relation": "typed computation"},
+                  {"record_id": ids["seconds"], "relation": "reporting unit"}]
+    assert run["finding"] == {"references": references}
+    lab.start("later-author")
+    prior = lab.tool("lookup_research", topic="Pulse duration")["hits"][0]
+    assert prior["record_id"] == ids["duration"]
+    method = lab.tool("inspect_research", view="study", record_id=prior["record_id"], head=prior["head"])
+    assert ids["duration"] in method["use"].values()
+    value = lab.tool("assess_research", operation="compute", head=converted["head"], policy=run["policy"],
+                     record_id=converted["record_id"], unit=ids["seconds"])
+    assert value["value"] == converted["value"]
+    finding = lab.tool("record_finding", title="Pulse A in seconds", question="How long was pulse A?",
+                       method="Applied the recorded pulse duration method.", observation="1/250 s.",
+                       sources=["Original run.csv", "Fixture timing log"], summary="Pulse A lasted 0.004 s.",
+                       limits="One pulse. Monetary cost unavailable.", **run["finding"],
+                       costs={"scope": "One observation", "source_index": 2, "attempts": 1})
+    assert finding["local_record"] and not finding["pending_local"]
+    persisted = lab.tool("inspect_research", view="record", record_id=finding["local_record"])
+    assert persisted["fields"]["reference_heads"] == {item["record_id"]: run["head"] for item in references}
+    links = lab.cli("show", run["head"], ids["value"])["inputs"]
+    assert {(edge["role"], edge["target"]) for edge in links} == {
+        ("method", ids["duration"]), ("input", ids["start"]), ("input", ids["end"])}
+    original = lab.tool("inspect_research", view="artifact", head=run["head"], record_id=ids["raw"])
+    assert original["content"].encode() == (lab.workspace / "run.csv").read_bytes()
+    evidence = lab.tool("inspect_research", view="evidence", record_id=finding["local_record"])
+    costs = evidence["findings"][0]["evidence"]["reported_costs"]
+    assert costs["attempts"] == 1 and costs["usd_micros"] is None
+
+    # Reuse the recorded definitions directly, including the selected output unit.
+    definitions = study.pop("definitions")
+    study["use"] = {name: ids[name] for name in definitions}
+    study.pop("responsible")
+    study["compute"] = [requested]
+    (lab.workspace / "run.csv").write_bytes(b"pulse,start_ms,end_ms\nA,10,15\n")
+    study["records"]["end"]["fields"]["value"] = [15, 1]
+    reused = lab.tool("capture_research", **example)
+    assert reused["complete"] and reused["ids"]["duration"] == ids["duration"]
+    assert reused["computations"][0]["value"]["value"] == [1, 200]
+    assert reused["computations"][0]["value"]["unit"] == ids["seconds"]
+
+    study["use"].pop("duration")
+    study["responsible"] = "Timing group"
+    study["definitions"] = {"duration": {
+        "title": "Pulse duration, revised", "version": "2",
+        "definition": definitions["duration"]["definition"],
+        "inputs": [["parameter", "elapsed", "start"], ["parameter", "elapsed", "end"],
+                   ["result-type", "elapsed"], ["previous-version", ids["duration"]]],
+    }}
+    revised = lab.tool("capture_research", **example)
+    assert revised["complete"] and revised["ids"]["duration"] != ids["duration"]
+    definition = lab.cli("show", revised["head"], revised["ids"]["duration"])
+    assert definition["fields"]["version"] == "2"
+    assert any(edge["role"] == "previous-version" and edge["target"] == ids["duration"]
+               for edge in definition["inputs"])
+    assert revised["computations"][0]["value"] == reused["computations"][0]["value"]
+
+    # Unit selection does not grant use of the unit.
+    study["policy"]["definitions"].remove("seconds")
+    rejected = lab.tool("capture_research", **example)
+    assert not rejected["complete"] and rejected["step"] == "compute", rejected
+    assert "finding" not in rejected and not rejected["computations"]
+
+    # A full unit ID with an unchanged policy still carries notices from the current inventory.
+    notice = lab.put("notice", {"reason": "The specified reporting unit is under review."},
+                     [link("target", ids["seconds"])], subject="Unit review")
+    lab.snapshot()
+    study["policy"] = revised["policy"]
+    study["use"].pop("seconds")
+    study["compute"] = [{**requested, "unit": ids["seconds"]}]
+    reviewed = lab.tool("capture_research", **example)
+    assert reviewed["complete"] and reviewed["review"]["notices"] == [notice], reviewed
+
+
 def two_questions(root):
     # A question view can omit the other question even with complete coverage.
     lab = Lab(root)
@@ -277,6 +375,7 @@ def interrupted(root):
     lab.save(executable=blocked)
     partial = lab.tool("capture_research", **sample)
     assert not partial["complete"] and partial["step"] == "replay" and partial["failure"]
+    assert "finding" not in partial
     first, = partial["assessments"]
     assert "matches" not in first
     lab.save()
@@ -316,6 +415,7 @@ def interrupted_turn(root):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
-        for scenario in (transfer, two_questions, invalid, series, structured_input, interrupted, interrupted_turn):
+        for scenario in (transfer, typed_computation_handoff, two_questions, invalid, series, structured_input,
+                         interrupted, interrupted_turn):
             scenario(Path(temp) / scenario.__name__)
     print("PASS: named definitions, linked bytes, authentic assessments, explicit grants, transfer and replay")

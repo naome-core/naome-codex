@@ -29,7 +29,8 @@ CAPTURE_FIELDS = {
     "study": {"type": "object", "required": ["subject"],
               "description": "Before measuring use inspect_research(view=study,definition=plan). Save the plan, "
                              "then use its run with files, test.table or cases and explicit policy. "
-                             "Alternatively supply native definitions or reuse exact IDs in use."},
+                             "For typed calculations use definition=records, reuse exact IDs in use, "
+                             "and set compute=[{record_id:'value',unit:'unit_name'}] for a chosen unit."},
     "document": {**REQUEST, "description": "Exact Protocol Document. Host metadata stays in the queue."},
     "parent": IDENTIFIER, "stream": IDENTIFIER, "append_at": NUMBER, "record_wire": FLAG, "expected": IDENTIFIER,
     "direct": {**FLAG, "description": "file only. Synchronous, without a queue. Requires expected_sha256."},

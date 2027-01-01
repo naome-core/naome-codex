@@ -8,6 +8,7 @@ import wire_json
 from acquisition import finding_artifact
 from evidence import ID, METHOD_LINKS
 from experiment_plan import FORMAT, bind_plan, expand_rule, named_inputs, plan_records, read_plan, run_template
+from finding import MAX_REFERENCES
 from journal import next_offset
 from pinned_evidence import PinnedEvidence, notice_review
 from protocol_capture import archive_access, enqueue_native, require_protocol
@@ -181,7 +182,8 @@ def inspect_study(protocol, args):
                     "Adapt requires to your prerequisites. Here step 5 checks that the clock did not go backwards. "
                     "A reversed interval stays open. "
                     "For reuse inspect this view with head and record_id, then supply use instead of definitions. "
-                    "For explicit records and computation use this view with definition=records."),
+                    "For explicit records use definition=records. In compute use a name or "
+                    "{record_id:'value',unit:'unit_name'} with a defined unit."),
             "limits": ("This seals only the study and its inputs. Omit policy and checks to save "
                        "definitions only. For checks supply an existing policy ID or an authorized receiver and "
                        "explicit definitions for this evaluation. Use policy.permissions only for explicitly selected "
@@ -427,11 +429,16 @@ def study_nodes(study, *, controls=False):
             raise ValueError("Checks need an existing policy ID or an authorized receiver and explicit definitions.")
         else:
             identifier(policy)
+    computations = []
     for item in values:
-        reference(item)
+        if isinstance(item, dict):
+            validate(item, ("record_id", "unit"))
+            computations.append({key: reference(item[key]) for key in ("record_id", "unit")})
+        else:
+            computations.append({"record_id": reference(item)})
     for query in checks:
         assessment_request(query, reference)
-    return [(name, nodes[name]) for name in graph.static_order() if name in nodes]
+    return [(name, nodes[name]) for name in graph.static_order() if name in nodes], computations
 
 
 def study_receipts(protocol, head, records):
@@ -467,7 +474,7 @@ def capture_study(protocol, study, *, full=False):
     test = study.get("test")
     if "test" in study:
         study, cases, controls = series(study, files)
-    nodes = study_nodes(study, controls=bool(controls))
+    nodes, computations = study_nodes(study, controls=bool(controls))
     science = protocol.runtime["science"]
     policy = study.get("policy")
     if (isinstance(policy, dict) and policy.get("permissions", {}).get("checkers")
@@ -544,7 +551,9 @@ def capture_study(protocol, study, *, full=False):
                 if (("definition" in spec and edge[0] == "previous-version") or
                         (planning and name == "plan" and edge[0] == "references" and edge[2:] == [METHOD_LINKS["revises"]])):
                     registered[ids[name]].setdefault("predecessors", []).append(resolve(edge[1]))
-        roots = [*registered, *(resolve(v) for v in study.get("compute", []))]
+        computations = [{key: resolve(ref) for key, ref in item.items()} for item in computations]
+        compute_roots = {record for item in computations for record in item.values()}
+        roots = [*registered, *compute_roots]
         requests = [assessment_request(q, resolve) for q in study.get("assess", [])]
         for request in requests:
             roots.extend([request["target"], *request["arguments"], *request.get("previous_receipts", ()),
@@ -552,7 +561,7 @@ def capture_study(protocol, study, *, full=False):
         if policy:
             roots.append(policy)
         head = result["head"] = seal(roots)
-        dependencies = set(ids.values())
+        dependencies = set(ids.values()) | compute_roots
         for index, query in enumerate(requests):
             result["step"] = "assess"
             request = {**query, "policy": policy}
@@ -590,10 +599,10 @@ def capture_study(protocol, study, *, full=False):
             result["head"] = seal([*roots, *receipts])
             registered.update(receipts)
         study_receipts(protocol, result["head"], registered)
-        for name in study.get("compute", []):
+        for computation in computations:
             result["step"] = "compute"
-            value = protocol.assess("compute", {"record_id": resolve(name), "head": head, "policy": policy})
-            result["computations"].append({"record_id": resolve(name), "head": head, **value})
+            value = protocol.assess("compute", {"head": head, "policy": policy, **computation})
+            result["computations"].append({"record_id": computation["record_id"], "head": head, **value})
         result.pop("step")
         result["complete"] = True
         if result["assessments"]:
@@ -622,6 +631,20 @@ def capture_study(protocol, study, *, full=False):
         if planning:
             result["next_action"] = ("Plan saved without results or permission grants. When data are ready, adapt run "
                                      "and explicitly select authorized definitions for the receiver.")
+        elif computations:
+            references = {}
+            for item in computations:
+                references[item["record_id"]] = "typed computation"
+                if "unit" in item:
+                    references.setdefault(item["unit"], "reporting unit")
+            if len(references) <= MAX_REFERENCES:
+                result["finding"] = {"references": [
+                    {"record_id": record, "relation": relation} for record, relation in references.items()]}
+                citation = "Select the references you used from finding."
+            else:
+                citation = "Cite the relevant computation and reporting unit IDs in references."
+            result["next_action"] = ("Check the value, unit, inputs and notices. " + citation
+                                     + " Cite an assessment only for the exact proposition.")
         elif cases:
             result["next_action"] = ("Review each result, coverage and open tasks. In record_finding pass study_head "
                                      "to link observations, rule and plan. Add assessment for one matching proposition. "
