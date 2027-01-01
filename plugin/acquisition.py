@@ -149,16 +149,17 @@ def read_workspace_file(bridge, binding, filename, limit, *, root_name=None, rev
     return raw, {"file": relative.as_posix(), "sha256": digest, "bytes": size}
 
 
+def parse_research_json(raw):
+    document = wire_json.loads(raw.decode("utf-8"), object_pairs_hook=wire_json.unique_fields)
+    check_research_input(document)
+    return document
+
+
 def read_measurement_file(bridge, binding, filename):
     if not isinstance(filename, str) or Path(filename).suffix.lower() != ".json":
         raise ValueError("Use a workspace-relative .json file.")
     raw, artifact = read_workspace_file(bridge, binding, filename, MAX_MEASUREMENT_BYTES)
-    try:
-        document = wire_json.loads(raw.decode("utf-8"), object_pairs_hook=wire_json.unique_fields)
-    except RecursionError as error:
-        raise ValueError("The measurement file is nested too deeply.") from error
-    check_research_input(document)
-    return raw, measurement(document), artifact
+    return raw, measurement(parse_research_json(raw)), artifact
 
 
 def read_artifact_file(bridge, binding, spec, *, file_limit=MAX_ARTIFACT_BYTES, read_limit=MAX_SOURCE_BYTES, sink=None):

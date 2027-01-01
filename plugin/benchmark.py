@@ -5,8 +5,7 @@ import re
 from pathlib import Path
 
 import wire_json
-from acquisition import MAX_ARTIFACT_BYTES, read_workspace_file
-from research_privacy import check_research_input
+from acquisition import MAX_ARTIFACT_BYTES, parse_research_json, read_workspace_file
 
 BENCHMARK_REPORT = {
     "type": "object",
@@ -107,12 +106,7 @@ def benchmark_report(bridge, binding, selection):
     payload, artifact = read_workspace_file(bridge, binding, path, MAX_ARTIFACT_BYTES)
     if artifact["sha256"] != selection["sha256"]:
         raise ValueError("The benchmark file differs from the selected report.")
-    try:
-        report = wire_json.loads(payload.decode("utf-8"), object_pairs_hook=wire_json.unique_fields)
-    except RecursionError as error:
-        raise ValueError("The benchmark report is nested too deeply.") from error
-    check_research_input(report)
-    comparison = benchmark_values(report, profile)
+    comparison = benchmark_values(parse_research_json(payload), profile)
     lines = []
     for metric in comparison["metrics"]:
         values = ", ".join(f"{condition} {value:.8g}" for condition, value in

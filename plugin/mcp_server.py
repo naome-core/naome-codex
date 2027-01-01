@@ -30,7 +30,6 @@ from research_card import card_data, recent_card_data, research_text
 from research_privacy import check_research_input
 from research_view import exact_search_record, inspect_research, native_question, native_record, resume_research
 
-READ_ONLY = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
 MAX_RECENT_RECORDS = 10
 LAB = {"type": "string", "description": "Enrolled lab name."}
 READ_TARGET = {
@@ -64,9 +63,9 @@ RECORD_FIELDS = {
                 "description": "Evidence citations."},
 }
 RECORD_REQUIRED = ["category"]
-APPEND_ANNOTATIONS = {**READ_ONLY, "readOnlyHint": False}
-CHANGE_ANNOTATIONS = {**APPEND_ANNOTATIONS, "destructiveHint": True}
 SETUP_WRITES = {"capture_research", "record_finding", "retry_research_delivery"}
+WRITE_TOOLS = SETUP_WRITES | {"create_project", "select_lab", "resume_research", "propose_research",
+                             "investigate_research", "compare_research", "exchange_research"}
 SNAPSHOT_LIMITS = {
     "max_bytes": {"type": "integer", "minimum": 1, "default": receipt_snapshots.MAX_BYTES,
                   "description": "Logical byte budget per missing search snapshot on this retry only."},
@@ -75,7 +74,14 @@ SNAPSHOT_LIMITS = {
 }
 
 
-def tool(name, description, properties, required, **metadata):
+def requires_write(name, arguments):
+    if name == "assess_research":
+        return arguments.get("operation") not in (
+            "replay", "compute", "verify_execution", "verify_disclosure", "verify_signature")
+    return name in WRITE_TOOLS
+
+
+def tool(name, description, properties, required, *, destructive=False, title=None, **metadata):
     return {
         "name": name,
         "description": description,
@@ -84,6 +90,9 @@ def tool(name, description, properties, required, **metadata):
             "required": required, "additionalProperties": False,
             **({"$defs": {"coverage": COVERAGE_SCHEMA}} if properties is RECORD_FIELDS else {}),
         },
+        # A mixed tool like assess_research advertises its broadest effect.
+        "annotations": {"readOnlyHint": not requires_write(name, {}), "destructiveHint": destructive,
+                        "openWorldHint": False, **({"title": title} if title else {})},
         **metadata,
     }
 
@@ -94,19 +103,19 @@ TOOLS = [
          {
              "project": {"type": "string", "pattern": f"^{PROJECT}$",
                          "description": "A short lowercase name for the new project and its folder."},
-         }, ["project"], annotations=APPEND_ANNOTATIONS),
+         }, ["project"]),
     tool("research_status", "Check the lab and queue. For recording checks use view=recording and report readiness. "
          "Do not create a test entry unless explicitly requested.",
-         {"view": {"enum": ["recording"]}}, [], annotations=READ_ONLY),
+         {"view": {"enum": ["recording"]}}, []),
     tool("select_lab", "Select a lab within this workspace project before recording evidence in this turn. "
          "Set remember only when the user wants it as this chat's default lab.",
          {"lab": LAB, "remember": {"type": "boolean", "default": False}},
-         ["lab"], annotations=CHANGE_ANNOTATIONS),
+         ["lab"], destructive=True),
     tool("resume_research", "Continue a question and optional plan in this project and lab. "
          "Use include_workflow for details or head for transferred studies.",
          {**AT_POLICY, "scope": LOOKUP_FIELDS["scope"], "question": IDENTIFIER, "plan": IDENTIFIER,
           "include_workflow": FLAG},
-         ["question"], annotations=CHANGE_ANNOTATIONS),
+         ["question"], destructive=True),
     tool("lookup_research", "Find prior work in approved local evidence. Use topic for keywords and query for one project. "
          "Lookup cannot enroll, record or retry delivery. Other projects require an explicitly shared lab.",
          {**LOOKUP_FIELDS, "topic": {"type": "string", "minLength": 1, "maxLength": QUERY_LIMIT,
@@ -122,11 +131,11 @@ TOOLS = [
           "scan": {**FLAG, "description": "Bypass the optional index."},
           "require_index": {**FLAG, "description": "Native search only. Refuse an inventory fallback if the index is missing or invalid."},
           "detail": DETAIL, "display": {"type": "boolean", "default": False}},
-         [], annotations=READ_ONLY),
+         []),
     tool("show_research", "Open a card only on request. For a recording card pass just view=recording. Omit project and lab.",
          {**LOOKUP_FIELDS, "record_id": IDENTIFIER,
           "view": {"enum": ["record", "question", "recording"]}},
-         [], _meta=TOOL_META, annotations=READ_ONLY),
+         [], _meta=TOOL_META),
     tool("inspect_research", "Use study with definition=methods for available options, checker for competing "
          "interpretations, plan for numbers, categories for labels, series for a run "
          "or pass head and record_id to inspect a plan or method. "
@@ -141,7 +150,7 @@ TOOLS = [
           "expand": {**FLAG, "description": "Resend repeated peers in related."},
           "include_workflow": {"type": "boolean", "description": "In view=question, include methods, evaluations and visible revisions."},
           "view": {"enum": ["summary", "record", "question", "impact", "live_impact", "related", "evidence", *INSPECT_VIEWS], "default": "summary"}},
-         [], annotations=READ_ONLY),
+         []),
     tool("record_finding", "In an approved workspace, save title, question, method, observation, sources, artifacts, summary and limits. "
          "For rule-based work include study_head and check verification. Cite any native decision in references. "
          "Keep text fields within 500 characters. For stage=observation omit summary and verdict. "
@@ -149,43 +158,42 @@ TOOLS = [
          {**FINDING_FIELDS, "detail": DETAIL, "assertion": {**RESEARCH_FIELDS["assertion"],
           "description": "Check measurement_file or a continued reading, e.g. {difference_above:15, unit:'ticks'}."}},
          FINDING_REQUIRED,
-         annotations={**APPEND_ANNOTATIONS, "title": "Record Local Finding"}),
+         title="Record Local Finding"),
     tool("capture_research", "Append to the active local NAOME Protocol archive. Cite sources for notes. "
          "Use study to save a plan before measuring, then run its rule on files and replay results. "
          "Requires an approved workspace. Use document for exact Protocol fields and links, file for a queued source up to 16 MiB. "
          "For larger files use direct=true and artifact_file.expected_sha256. "
          "Use custody or stream for pinned batches. Sign only with explicit authorization.",
          RECORD_FIELDS, RECORD_REQUIRED,
-         annotations={**APPEND_ANNOTATIONS, "title": "Capture Local Research"}),
+         title="Capture Local Research"),
     tool("assess_research", "Use record_id for a Codex measurement. Assess an AssessmentQuery at head, "
          "batch via assess_session, replay receipts or reassess. Verify signatures using a trusted public key.",
-         {**ASSESS_FIELDS}, [], annotations={**APPEND_ANNOTATIONS, "title": "Check Local Evidence"}),
+         {**ASSESS_FIELDS}, [], title="Check Local Evidence"),
     tool("propose_research", "Generate alternatives with an admitted generator and ProposalRequest. "
          "Supply question, generator, limit, budget and optional inputs. Use seal for selected plan readback.",
-         {**QUERY, "seal": FLAG}, [*QUERY], annotations=APPEND_ANNOTATIONS),
+         {**QUERY, "seal": FLAG}, [*QUERY]),
     tool("investigate_research", "Record a native ResearchStep at a pinned head and policy. Choose or strategize, "
          "observe separately, check, revise, compute, adapt, consider, apply, reverse or assess a consequence. "
          "No execution. Use seal for a new full snapshot, then inspect_research view=revisit under your policy.",
-         {**QUERY, "seal": FLAG, "budget": {"type": "integer", "minimum": 1}}, [*QUERY],
-         annotations=APPEND_ANNOTATIONS),
+         {**QUERY, "seal": FLAG, "budget": {"type": "integer", "minimum": 1}}, [*QUERY]),
     tool("compare_research", "Apply the sealed comparison and criterion to a signed ComparisonRequest. "
          "Select the rule explicitly. Named evidence alone cannot establish independent control.",
          {**QUERY, "controller_key": CONTROLLER,
           "rule": {"enum": ["defined-study", "evidence-comparison"],
                    "description": "Protected trial with controller or named evidence with witness. No fallback."},
           "seal": {**FLAG, "description": "Snapshot the full local inventory and read back the decision."}},
-         [*QUERY, "controller_key", "rule"], annotations=APPEND_ANNOTATIONS),
+         [*QUERY, "controller_key", "rule"]),
     tool("review_research", "ReviewRequest for provenance, independence, exposure and corrections. Check each row.",
-         {"request": REQUEST}, ["request"], annotations=READ_ONLY),
+         {"request": REQUEST}, ["request"]),
     tool("exchange_research", "Preview, extract or open a local .nao using private staging. Extraction and recovery write local files. "
          "For atomic merge or custody trace supply sources with file and independent "
          "expected_head. Recover a large source locally in one call with operation=recover, head, parts, "
          "expected_sha256 and file. Supply receipts for replay. Use project for explicitly authorized signed selections and show for verified bytes.",
-         {**EXCHANGE_FIELDS}, ["operation"], annotations=CHANGE_ANNOTATIONS),
+         {**EXCHANGE_FIELDS}, ["operation"], destructive=True),
     tool("retry_research_delivery", "Set up an approved workspace or retry this chat's pending writes, reviews and search snapshots. "
          "Use findings_only for accepted findings, or project_pending for all pending records across chats in this project and lab.",
          {"findings_only": FLAG, "project_pending": FLAG, **SNAPSHOT_LIMITS}, [],
-         annotations={**APPEND_ANNOTATIONS, "title": "Retry Local Delivery"}),
+         title="Retry Local Delivery"),
 ]
 
 
@@ -247,14 +255,6 @@ def record_card(record, cards=None):
                             if isinstance(sources, list) else []},
                            details))
     return reply
-
-
-def requires_write(name, arguments):
-    if name == "assess_research":
-        return arguments.get("operation") not in (
-            "replay", "compute", "verify_execution", "verify_disclosure", "verify_signature")
-    return name in SETUP_WRITES | {"create_project", "select_lab", "resume_research", "propose_research",
-                                   "investigate_research", "compare_research", "exchange_research"}
 
 
 def do_tool(name, arguments, meta=None, pages=None):

@@ -54,10 +54,10 @@ def cached_asset(cache, name, limit, fetch, verify, offline):
         data = fetch()
     if len(data) > limit:
         raise ValueError(f"Build input exceeds the size limit: {name}")
-    verify(data)
+    verified = verify(data)
     if not file.exists():
         file.write_bytes(data)
-    return data
+    return data, verified
 
 
 def pinned_download(cache, name, url, checksum, limit, offline):
@@ -65,7 +65,8 @@ def pinned_download(cache, name, url, checksum, limit, offline):
         if hashlib.sha256(data).hexdigest() != checksum:
             raise ValueError(f"Unexpected release digest for {name}")
 
-    return cached_asset(cache, name, limit, lambda: web_asset(url, limit), verify, offline)
+    data, _ = cached_asset(cache, name, limit, lambda: web_asset(url, limit), verify, offline)
+    return data
 
 
 def python_runtime(triple, cache, destination, offline):
@@ -131,8 +132,8 @@ def python_notices(cache, runtime, offline):
 def protocol_runtime(triple, cache, runtime, offline):
     release_digests(triple)
     name = asset_name(triple)
-    raw = cached_asset(cache, name, 32 * MIB, lambda: download(triple),
-                       lambda data: verified_executable(triple, data), offline)
+    raw, _ = cached_asset(cache, name, 32 * MIB, lambda: download(triple),
+                          lambda data: verified_executable(triple, data), offline)
     if triple.endswith("-msvc"):
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             license_text = archive.read("LICENSE")

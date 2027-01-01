@@ -16,11 +16,11 @@ def stage(directory, cache, *, offline=False):
     release_digests(triple)
     cache.mkdir(parents=True, exist_ok=True)
     name = asset_name(triple)
-    payload = cached_asset(cache, name, LIMIT, lambda: download(triple),
-                           lambda data: verified_executable(triple, data), offline)
+    _, executable = cached_asset(cache, name, LIMIT, lambda: download(triple),
+                                 lambda data: verified_executable(triple, data), offline)
     directory.mkdir()
     path = directory / EXE
-    path.write_bytes(verified_executable(triple, payload))
+    path.write_bytes(executable)
     path.chmod(0o700)
     return path.resolve()
 

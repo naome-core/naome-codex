@@ -165,9 +165,12 @@ def select_bytes(raw, artifact, spec, limit):
     if artifact["media_type"].startswith("text/") or artifact["media_type"] == "application/json":
         selected.decode("utf-8")
     payload = raw if whole else selected
-    artifact.update(source_sha256=artifact["sha256"], source_bytes=len(raw), byte_range=[start, end],
-                    selection_sha256=checksum(selected), retained="file" if whole else "selection",
-                    bytes=len(payload), sha256=checksum(payload))
+    # The source digest came from the same immutable bytes before selection.
+    source_digest = artifact["sha256"]
+    selection_digest = source_digest if start == 0 and end == len(raw) else checksum(selected)
+    artifact.update(source_sha256=source_digest, source_bytes=len(raw), byte_range=[start, end],
+                    selection_sha256=selection_digest, retained="file" if whole else "selection",
+                    bytes=len(payload), sha256=source_digest if whole else selection_digest)
     if key in ("lines", "frame"):
         artifact[key] = spec[key]
     if key == "quote":

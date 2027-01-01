@@ -82,19 +82,22 @@ def verified_payload(protocol, head, record, args):
         count = protocol.call("recover", "file", head, artifact["descriptor"], str(path), "--bytes", str(size))
         with path.open("rb") as stream:
             raw = stream.read(size + 1)
-    if count != size or len(raw) != size or checksum(raw) != artifact.get("sha256"):
+    if count != size or len(raw) != size or (digest := checksum(raw)) != artifact.get("sha256"):
         raise DeliveryError("The recovered payload differs from the cited length or digest.")
     window = [0, size]
     if "byte_range" in artifact:
         start, end = coordinates(artifact["byte_range"], 0)
         if artifact.get("retained") == "file":
-            if end > size or checksum(raw) != artifact.get("source_sha256") or artifact.get("source_bytes") != size:
+            if end > size or digest != artifact.get("source_sha256") or artifact.get("source_bytes") != size:
                 raise DeliveryError("The recorded source revision is inconsistent.")
             window = [start, end]
         elif (artifact.get("retained") != "selection" or end - start != size
               or type(artifact.get("source_bytes")) is not int or end > artifact["source_bytes"]):
             raise DeliveryError("The recorded source extent is inconsistent.")
-        if end <= start or checksum(raw[slice(*window)]) != artifact.get("selection_sha256"):
+        if end <= start:
+            raise DeliveryError("The cited selection does not match the stored bytes.")
+        selection_digest = digest if window == [0, size] else checksum(raw[slice(*window)])
+        if selection_digest != artifact.get("selection_sha256"):
             raise DeliveryError("The cited selection does not match the stored bytes.")
     result = {"head": head, "record_id": record, "artifact": artifact, "payload_sha256_verified": True,
               "entire_source_archived": artifact.get("retained") != "selection"}
