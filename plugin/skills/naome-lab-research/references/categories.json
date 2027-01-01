@@ -1,0 +1,70 @@
+{
+  "category": "study",
+  "study": {
+    "subject": "Readable signal in a qualified session",
+    "responsible": "Local observations group",
+    "definitions": {
+      "signal": {
+        "title": "Signal label",
+        "definition": {"type": "datatype", "constructors": {"present": [], "absent": [], "masked": []}}
+      },
+      "session": {
+        "title": "Session label",
+        "definition": {"type": "datatype", "constructors": {"qualified": [], "pending": []}}
+      },
+      "readable": {
+        "title": "The signal is readable",
+        "definition": {"type": "evaluator", "parameters": ["signal"], "cases": [
+          {"when": [["present"]], "then": true},
+          {"when": [["absent"]], "then": true},
+          {"when": [["masked"]], "then": false}
+        ]},
+        "inputs": [["parameter", "signal", "signal"]]
+      },
+      "qualified": {
+        "title": "The session is qualified",
+        "definition": {"type": "evaluator", "parameters": ["session"], "cases": [
+          {"when": [["qualified"]], "then": true},
+          {"when": [["pending"]], "then": false}
+        ]},
+        "inputs": [["parameter", "session", "session"]]
+      },
+      "present": {
+        "title": "The signal is present",
+        "definition": {"type": "evaluator", "parameters": ["signal"], "cases": [
+          {"when": [["present"]], "then": true},
+          {"when": [["absent"]], "then": false},
+          {"when": [["masked"]], "then": false}
+        ]},
+        "inputs": [["parameter", "signal", "signal"]]
+      },
+      "rule": {
+        "title": "Signal presence with two prerequisites",
+        "definition": {"type": "rule", "parameters": ["signal", "session"], "requires": [2, 3], "steps": [
+          {"op": "input", "name": "signal"},
+          {"op": "input", "name": "session"},
+          {"op": "call", "args": [0]},
+          {"op": "call", "args": [1]},
+          {"op": "call", "args": [0]}
+        ]},
+        "inputs": [
+          ["parameter", "signal", "signal"], ["parameter", "session", "session"],
+          ["function", "readable", "2"], ["function", "qualified", "3"], ["function", "present", "4"]
+        ]
+      }
+    },
+    "plan": {
+      "question": "Was the signal present in a qualified session?",
+      "predicate": "signal-present",
+      "budget": 4096,
+      "rule": "rule",
+      "inputs": {"signal": ["type", "signal"], "session": ["type", "session"]},
+      "design": {
+        "approach": "Evaluate both supplied labels on each row.",
+        "scope": "One observation per sample.",
+        "criterion": "Require a qualified session and a readable signal. Only then distinguish presence from absence.",
+        "outcome_access": "unknown"
+      }
+    }
+  }
+}

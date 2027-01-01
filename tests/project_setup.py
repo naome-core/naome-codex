@@ -1,11 +1,10 @@
 """Provision a local archive through the normal MCP entry point."""
 
 import json
-import os
 import tempfile
 from pathlib import Path
 
-from integration import NAO, cli, prompt, value
+from integration import NAO, cli, environment, start_turn, value
 
 
 def main():
@@ -17,22 +16,26 @@ def main():
         settings = {"nao": str(NAO), "projects": {"existing": existing},
                     "provisioning": {"workspace_root": str(workspaces), "archive_root": str(archives)}}
         config.write_text(json.dumps(settings))
-        env = dict(os.environ, NAOME_CODEX_CONFIG=str(config), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
+        env = environment(config)
 
         assert "project name" in value(env, "create_project", error=True, project="../outside")
         assert "project name" in value(env, "create_project", error=True, project="remote", mode="network")
         assert not workspaces.exists() and not archives.exists()
+        assert "requires approval" in value(env, "create_project", error=True, project="calibration-study")
+        assert not workspaces.exists() and not archives.exists()
+        settings["provisioning"]["allow_project_creation"] = True
+        config.write_text(json.dumps(settings))
         assert "already exists" in value(env, "create_project", error=True, project="existing")
 
         project = value(env, "create_project", project="calibration-study")
         workspace, lab = workspaces / "calibration-study", archives / "calibration-study"
         assert project == {"project": "calibration-study", "created": True, "workspace": str(workspace),
-                           "lab": {"directory": str(lab), "archive": str(lab / "archive.sqlite")}}
-        assert workspace.is_dir() and (lab / "archive.sqlite").is_file()
+                           "lab": {"directory": str(lab), "archive": str(lab / "evidence.nao")}}
+        assert workspace.is_dir() and (lab / "evidence.nao").is_file()
         assert not (lab / "node.json").exists() and not (lab / "identity.key").exists()
         assert value(env, "create_project", project="calibration-study") == {**project, "created": False}
-        token, _ = prompt(env, workspace, "calibration-chat", "one")
-        saved = value(env, "capture_research", binding_token=token, category="hypothesis",
+        meta, _ = start_turn(env, workspace, "calibration-chat", "one")
+        saved = value(env, "capture_research", meta=meta, category="hypothesis",
                       title="Local evidence", summary="The archive is available.", sources=[])
         identifier = saved["local_record"]
         assert identifier and saved["pending_local"] == 0

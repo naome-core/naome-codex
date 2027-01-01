@@ -1,0 +1,59 @@
+{
+  "category": "study",
+  "study": {
+    "subject": "Pulse A",
+    "responsible": "Local timing study",
+    "files": {"raw":"run.csv"},
+    "definitions": {
+      "time": {"title":"Pulse time dimension","definition":{"type":"base_dimension"}},
+      "elapsed": {"title":"Pulse time","definition":{"type":"quantity"},"inputs":[["dimension","time"]]},
+      "ms": {"title":"Pulse milliseconds","definition":{"type":"unit","symbol":"ms","factor":[1,1]},"inputs":[["quantity","elapsed"]]},
+      "duration": {
+        "title": "Pulse duration",
+        "definition": {
+          "type": "method",
+          "parameters": ["start","end"],
+          "steps": [{"op":"input","name":"start"},{"op":"input","name":"end"},{"op":"subtract","left":1,"right":0}]
+        },
+        "inputs": [["parameter","elapsed","start"],["parameter","elapsed","end"],["result-type","elapsed"]]
+      },
+      "rule": {
+        "title": "Pulse longer than three milliseconds on a nondecreasing clock",
+        "definition": {
+          "type": "rule",
+          "parameters": ["start","end"],
+          "requires": [5],
+          "steps": [
+            {"op":"input","name":"start"},
+            {"op":"input","name":"end"},
+            {"op":"call","args":[0,1]},
+            {"op":"constant","value":[3,1]},
+            {"op":"greater","left":0,"right":1},
+            {"op":"not","input":4},
+            {"op":"greater","left":2,"right":3}
+          ]
+        },
+        "inputs": [["parameter","elapsed","start"],["parameter","elapsed","end"],["function","duration","2"],["unit","ms","3"]]
+      }
+    },
+    "records": {
+      "q": {"kind":"question","fields":{"title":"Does the pulse exceed 3 ms?"}},
+      "start": {"kind":"occurrence","fields":{"value":[10,1]},"inputs":[["unit","ms"],["source-input","raw"]]},
+      "end": {"kind":"occurrence","fields":{"value":[14,1]},"inputs":[["unit","ms"],["source-input","raw"]]},
+      "value": {"kind":"derivation","fields":{},"inputs":[["method","duration"],["input","start","start"],["input","end","end"]]},
+      "claim": {
+        "kind": "claim",
+        "fields": {"predicate":"long-pulse","statement":"Pulse A exceeds 3 ms."},
+        "inputs": [["question","q"],["science-rule","rule"]]
+      },
+      "arg": {
+        "kind": "argument",
+        "fields": {"method":"defined-rule"},
+        "inputs": [["claim","claim"],["science-rule","rule"],["input","start","start"],["input","end","end"]]
+      }
+    },
+    "policy": {"receiver":"Local timing analysis","definitions":["time","elapsed","ms","duration","rule"]},
+    "compute": ["value"],
+    "assess": [{"target":"claim","arguments":["arg"],"budget":4096}]
+  }
+}

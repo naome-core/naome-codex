@@ -1,40 +1,69 @@
-"""Exercise hooks and stdio tools against the standalone Protocol release."""
+"""Exercise Codex MCP routing and stdio tools against the standalone Protocol release."""
 
 import json
 import os
-import re
 import subprocess
 import sys
 import shutil
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "plugin" / "entry.py"
 NAO = Path(os.environ.get("NAO_TEST_BINARY", shutil.which("nao") or str(Path.home() / ".cargo/bin" / ("nao.exe" if os.name == "nt" else "nao"))))
 RELEASE = json.loads((ROOT / "plugin" / "protocol-release.json").read_text(encoding="utf-8"))
+PROTOCOL_VERSION = RELEASE["protocol_version"]
 
 
 def instrument_cli(script, code):
     """Intercept selected calls in a fixture, forwarding the rest to the real release."""
-    script.write_text(f"#!{sys.executable}\n" + code + "\nimport subprocess\n"
+    script.write_text(f"#!{sys.executable}\nimport sys\nif len(sys.argv) == 1: sys.exit(0)\n"
+                      + code + "\nimport subprocess\n"
                       + f"sys.exit(subprocess.call([{str(NAO)!r}, *sys.argv[1:]]))\n", encoding="utf-8")
     if os.name == "nt":
         launcher = script.with_suffix(".cmd")
         launcher.write_text(f'@"{sys.executable}" "%~dp0{script.name}" %*\n', encoding="utf-8")
         return launcher
     script.chmod(0o700)
+    if sys.platform == "darwin":
+        # A newly written executable's first launch can exceed the CLI deadline.
+        # Start only the fixture here, without invoking its intercept or Protocol.
+        subprocess.run([script], check=True, timeout=15)
     return script
 
 
+@lru_cache(maxsize=1)
+def version():
+    return subprocess.check_output([NAO, "--version"], encoding="utf-8").strip()
+
+
+def cli_output(lab, *args, data=None):
+    raw = subprocess.check_output([NAO, "--db", lab / "evidence.nao", "--full-ids", *args],
+                                  input=json.dumps(data) if data is not None else "", encoding="utf-8")
+    report = json.loads(raw)
+    assert {"status", "data", "next_action", "effect"} <= report.keys()
+    return report
+
+
 def cli(lab, *args):
-    raw = subprocess.check_output([NAO, "--db", lab / "archive.sqlite", *args], encoding="utf-8")
-    return json.loads(raw) if raw.strip() else None
+    return cli_output(lab, *args)["data"]
+
+
+def inventory(lab, head, **filters):
+    return cli_output(lab, "search", "--head", head, "--inventory", "4096", "--filter", "-",
+                      data={"all": [{k: v} for k, v in filters.items()]})["data"]
 
 
 def initialize(lab):
     lab.mkdir(parents=True)
     cli(lab, "init")
+
+
+def environment(config, journal=None):
+    """Give each test process the selected config and its own journal."""
+    state = journal or config.with_name("journal.sqlite")
+    return dict(os.environ, NAOME_CODEX_CONFIG=str(config), NAOME_CODEX_STATE=str(state))
 
 
 def invoke(env, mode, payload):
@@ -43,9 +72,9 @@ def invoke(env, mode, payload):
     return json.loads(raw)
 
 
-def call(env, name, **arguments):
+def call(env, name, meta=None, **arguments):
     return invoke(env, "mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-        "name": name, "arguments": arguments,
+        "_meta": meta, "name": name, "arguments": arguments,
     }})["result"]
 
 
@@ -56,23 +85,28 @@ def value(env, name, error=False, **arguments):
     return text if error else json.loads(text)
 
 
-def prompt(env, workspace, session, turn):
-    result = invoke(env, "hook", {"hook_event_name": "UserPromptSubmit", "cwd": str(workspace),
-                                 "session_id": session, "turn_id": turn})
-    context = result["hookSpecificOutput"]["additionalContext"]
-    return re.search(r"binding_token ([A-Za-z0-9_-]+)", context)[1], context
+def metadata(workspace, thread, turn="turn-one", started=None):
+    context = {"thread_id": thread, "turn_id": turn, "workspaces": {str(workspace): {}}}
+    if started is not None:
+        context["turn_started_at_unix_ms"] = started
+    return {"threadId": thread, "x-codex-turn-metadata": context}
+
+
+def start_turn(env, workspace, session, turn="turn-one"):
+    meta = metadata(workspace, session, turn)
+    return meta, value(env, "research_status", meta=meta)
 
 
 def main():
-    expected_version = f"nao {RELEASE['protocol_version']}"
-    installed_version = subprocess.check_output([NAO, "--version"], encoding="utf-8").strip()
-    assert installed_version == expected_version, f"Expected {expected_version}, found {installed_version}"
+    expected_version = f"nao {PROTOCOL_VERSION}"
+    installed_version = version()
+    assert installed_version == expected_version, installed_version
     with tempfile.TemporaryDirectory(prefix="naome-codex-integration-") as scratch:
         temp = Path(scratch)
         lab = temp / "lab"
         initialize(lab)
-        installed_protocol = cli(lab, "capabilities")["version"]
-        assert installed_protocol == RELEASE["protocol_version"], installed_protocol
+        installed_protocol = cli(lab, "describe", "--capabilities")["version"]
+        assert f"nao {installed_protocol}" == installed_version, installed_protocol
         work = temp / "work"
         work.mkdir()
         subprocess.run(["git", "init", "-q", str(work)], check=True)
@@ -81,79 +115,62 @@ def main():
         others = temp / "unrelated"
         others.mkdir()
         projects = {
-            "repo-research": {"workspace": str(work), "lab": str(lab)},
-            "desk-research": {"workspace": str(desk), "lab": str(lab)},
+            "repo-research": {"workspace": str(work), "lab": str(lab), "shared_research": True},
+            "desk-research": {"workspace": str(desk), "lab": str(lab), "shared_research": True},
         }
         config = temp / "config.json"
         config.write_text(json.dumps({"nao": str(NAO), "projects": projects}))
-        env = dict(os.environ, NAOME_CODEX_CONFIG=str(config), NAOME_CODEX_STATE=str(temp / "queue.sqlite"))
-
-        def hook(event, workspace, session, **extra):
-            payload = {"hook_event_name": event, "cwd": str(workspace),
-                       "session_id": session, "turn_id": "turn-one", **extra}
-            return json.loads(subprocess.check_output(
-                [sys.executable, ENTRY, "hook"], input=json.dumps(payload), encoding="utf-8", env=env,
-            ))
+        env = environment(config, temp / "queue.sqlite")
 
         def mcp(messages):
             wire = "".join(json.dumps({"jsonrpc": "2.0", **item}) + "\n" for item in messages)
             output = subprocess.check_output([sys.executable, ENTRY, "mcp"], input=wire, encoding="utf-8", env=env)
             return [json.loads(line) for line in output.splitlines()]
 
-        def call_tool(name, token, **kwargs):
+        def call_tool(name, meta, **kwargs):
             return mcp([{"id": 5, "method": "tools/call", "params": {
-                "name": name, "arguments": {"binding_token": token, **kwargs},
+                "_meta": meta, "name": name, "arguments": kwargs,
             }}])[0]["result"]
 
-        def tool(name, token, **kwargs):
-            row = call_tool(name, token, **kwargs)
+        def tool(name, meta, **kwargs):
+            row = call_tool(name, meta, **kwargs)
             return row["isError"], row["content"][0]["text"]
 
-        def token_for(workspace, session, turn="turn-one"):
-            result = hook("UserPromptSubmit", workspace, session, prompt="Continue.", turn_id=turn)
-            context = result["hookSpecificOutput"]["additionalContext"]
-            return re.search(r"binding_token ([A-Za-z0-9_-]+)", context).group(1)
+        def context_for(workspace, session, turn="turn-one"):
+            return start_turn(env, workspace, session, turn)[0]
 
-        assert hook("UserPromptSubmit", others, "unrelated", prompt="Continue.") == {}
+        assert tool("lookup_research", metadata(others, "unrelated"))[0]
         assert not (temp / "queue.sqlite").exists()
-        for session, prompt in (
-            ("performance-research", "Test the hypothesis that the new implementation uses less memory."),
-            ("expression-research", "Investigate why two analyses of public gene expression data disagree."),
-            ("clinical-research", "Compare the primary endpoints of two published clinical trials."),
-            ("expression-edit", "Fix the misspelled expression unit in a figure caption."),
-            ("clinical-edit", "Alphabetize the clinical trial citations without changing their content."),
-        ):
-            context = hook("UserPromptSubmit", work, session, prompt=prompt)["hookSpecificOutput"]["additionalContext"]
-            assert "follow naome-lab-research" in context and "authorized R&D" in context
-            assert "within recording permissions" in context and "without retrying denied writes" in context
-            assert "selected local archive" in context
-            assert "Routine hooks record automatically" in context and "lookup_research" in context
-            assert "show_research for requested cards" in context
-            assert re.search(r"binding_token [A-Za-z0-9_-]+", context)
 
-        uri = "ui://naome/research-card-v5.html"
-        legacy_uri = "ui://naome/research-card-v1.html"
-        previous_uri = "ui://naome/research-card-v4.html"
+        uri = "ui://naome/research-card-v8.html"
+        unknown_uri = "ui://naome/research-card-v1.html"
+        previous_uri = "ui://naome/research-card-v6.html"
         responses = mcp([{"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
                          {"method": "notifications/initialized"}, {"id": 2, "method": "tools/list"},
                          {"id": 3, "method": "resources/list"},
                          {"id": 4, "method": "resources/read", "params": {"uri": uri}},
                          {"id": 5, "method": "resources/read", "params": {"uri": "ui://naome/unknown.html"}},
                          {"id": 6, "method": "resources/templates/list"},
-                         {"id": 7, "method": "resources/read", "params": {"uri": legacy_uri}},
+                         {"id": 7, "method": "resources/read", "params": {"uri": unknown_uri}},
                          {"id": 8, "method": "resources/read", "params": {"uri": previous_uri}}])
         assert responses[0]["result"]["protocolVersion"] == "2025-11-25"
         assert "resources" in responses[0]["result"]["capabilities"]
         manifest = json.loads((ROOT / "plugin" / "plugin.json").read_text())
         assert responses[0]["result"]["serverInfo"]["version"] == manifest["version"]
+        instructions = responses[0]["result"]["instructions"]
+        assert len(instructions) <= 512 and "lookup_research" in instructions and "record_finding" in instructions
+        assert "binding_token" not in json.dumps(responses[1])
         descriptors = {item["name"]: item for item in responses[1]["result"]["tools"]}
         assert descriptors.keys() == {
             "create_project", "research_status", "select_lab", "resume_research",
             "lookup_research", "show_research", "inspect_research", "assess_research", "capture_research", "retry_research_delivery",
-            "archive_tool_event",
+            "record_finding", "propose_research", "investigate_research", "compare_research", "review_research", "exchange_research",
         }
         assert descriptors["lookup_research"]["annotations"]["readOnlyHint"] is True
         assert descriptors["capture_research"]["annotations"]["readOnlyHint"] is False
+        for descriptor in descriptors.values():
+            assert all(type(descriptor["annotations"][field]) is bool
+                       for field in ("readOnlyHint", "destructiveHint", "openWorldHint"))
         assert "delivery" not in descriptors["capture_research"]["inputSchema"]["properties"]
         card_tools = {name: item["_meta"] for name, item in descriptors.items() if "_meta" in item}
         assert card_tools.keys() == {"show_research"}
@@ -168,6 +185,7 @@ def main():
         assert resource["_meta"]["openai/widgetMinFrameHeight"] == 0
         assert resource["_meta"]["openai/widgetHeightHint"] == 104
         assert "__NAOME_CARD_" not in resource["text"]
+        assert json.dumps(PROTOCOL_VERSION) in resource["text"]
         assert "ui/initialize" in resource["text"]
         assert responses[4]["error"]["code"] == -32002
         assert responses[5]["result"] == {"resourceTemplates": []}
@@ -179,21 +197,21 @@ def main():
                            "--root", identifier)
             return cli(node, "show", snapshot, identifier)
 
-        token = token_for(work, "repository-session", "offline-capture")
-        assert json.loads(tool("research_status", token)[1])["pending_local"] == 0
-        empty = call_tool("lookup_research", token)
+        meta = context_for(work, "repository-session", "offline-capture")
+        assert json.loads(tool("research_status", meta)[1])["pending_local"] == 0
+        empty = call_tool("lookup_research", meta)
         assert json.loads(empty["content"][0]["text"])["records"] == []
         assert "structuredContent" not in empty
-        assert call_tool("show_research", token)["structuredContent"]["records"] == []
-        bad_show = call_tool("show_research", token, view="question")
+        assert call_tool("show_research", meta)["structuredContent"]["records"] == []
+        bad_show = call_tool("show_research", meta, view="question")
         assert bad_show["isError"] and bad_show["structuredContent"] == {"display_error": True}
-        first_lookup = call_tool("lookup_research", token, query="calibration")
+        first_lookup = call_tool("lookup_research", meta, query="calibration")
         assert not first_lookup["isError"] and "structuredContent" not in first_lookup
         fresh = json.loads(first_lookup["content"][0]["text"])
         assert fresh == {"project": "repo-research", "lab": "default", "scope": "repo-research",
-                         "source": "codex_archive_receipts", "mode": "lexical", "hits": [],
+                         "source": "codex_archive_receipts", "mode": "protocol_search", "hits": [],
                          "coverage": "limited", "limited_coverage": True}
-        hypothesis = call_tool("capture_research", token, category="hypothesis",
+        hypothesis = call_tool("capture_research", meta, category="hypothesis",
                                title="Offline hypothesis", summary="The archive is available locally.", sources=[], display=True)
         status = json.loads(hypothesis["content"][0]["text"])
         assert not hypothesis["isError"]
@@ -202,19 +220,19 @@ def main():
         offline = show_local(lab, origin)
         assert offline["subject"] == "Offline hypothesis" and "naome_job" not in offline["fields"]
         assert hypothesis["structuredContent"]["record_id"] == origin
-        failed, message = tool("capture_research", token, category="hypothesis", title="Assigned",
+        failed, message = tool("capture_research", meta, category="hypothesis", title="Assigned",
                                summary="This call requests a removed destination.", sources=[], delivery="assigned")
         assert failed and "Invalid research record arguments" in message
         for retired in ("record_research", "search_research", "list_recent_research"):
-            assert "Unknown NAOME tool" in tool(retired, token)[1]
+            assert "Unknown NAOME tool" in tool(retired, meta)[1]
 
         summary = "The recovered archive contained the record and its references. " * 4
         sources = ["Synthetic fixture: <sample label>", "Synthetic fixture: archive readback"]
         citation = {"role": "references", "target": origin}
-        retired, message = tool("capture_research", token, category="result", title="Offline readback",
+        retired, message = tool("capture_research", meta, category="result", title="Offline readback",
                                 summary=summary, sources=sources, linked_records=[origin])
         assert retired and "Invalid research record arguments" in message
-        recorded = call_tool("capture_research", token, category="result", title="  Offline readback  ",
+        recorded = call_tool("capture_research", meta, category="result", title="  Offline readback  ",
                              summary=summary, sources=sources, inputs=[citation, citation], display=True)
         assert not recorded["isError"]
         record = json.loads(recorded["content"][0]["text"])["local_record"]
@@ -226,39 +244,38 @@ def main():
         assert recorded["_meta"] == {"naome/research-block": {
             "record_id": record, "summary": summary.strip(), "sources": sources, "linked_records": [origin],
         }}
-        assert token not in json.dumps(recorded) and sources[0] not in json.dumps(card)
+        assert "x-codex-turn-metadata" not in json.dumps(recorded) and sources[0] not in json.dumps(card)
         archived = show_local(lab, record)
         assert archived["subject"] == card["title"]
         assert archived["fields"]["summary"] == summary.strip() and archived["fields"]["sources"] == sources
         assert [(entry["role"], entry["target"]) for entry in archived["inputs"]] == [("references", origin)]
-        short_receipt = call_tool("capture_research", token, category="result", title=card["title"],
+        short_receipt = call_tool("capture_research", meta, category="result", title=card["title"],
                                   summary=summary, sources=sources, inputs=[citation])
         assert set(short_receipt) == {"isError", "content"} and not short_receipt["isError"]
         assert json.loads(short_receipt["content"][0]["text"])["local_record"] == record
-        shown = call_tool("show_research", token, record_id=record)
+        shown = call_tool("show_research", meta, record_id=record)
         assert not shown["isError"] and shown["structuredContent"] == recorded["structuredContent"]
         assert shown["_meta"] == recorded["_meta"]
 
         # A newer receipt in a different project must stay separate even on a shared lab.
-        other_token = token_for(desk, "other-project-receipts")
-        other = call_tool("capture_research", other_token, category="hypothesis",
+        other_context = context_for(desk, "other-project-receipts")
+        other = call_tool("capture_research", other_context, category="hypothesis",
                           title="Other project's receipt", summary="This lab is shared by two projects.", sources=[], display=True)
         assert not other["isError"] and other["structuredContent"]["record_id"] != record
-        assert hook("Stop", work, "repository-session", turn_id="offline-capture") == {}
-        reader = token_for(work, "reader-session")
+        reader = context_for(work, "reader-session")
 
         config.write_text(json.dumps({"nao": str(temp / "unavailable"), "projects": projects}))
-        queued = call_tool("capture_research", token, category="method",
+        queued = call_tool("capture_research", meta, category="method",
                            title="Deferred locally", summary="Repeat the readback.", sources=[])
         status = json.loads(queued["content"][0]["text"])
         assert not queued["isError"] and status["pending_local"] == 1 and status["local_record"] is None
         assert "structuredContent" not in queued and "_meta" not in queued
-        pending_receipt = call_tool("capture_research", token, category="method",
+        pending_receipt = call_tool("capture_research", meta, category="method",
                                     title="Deferred locally", summary="Repeat the readback.", sources=[])
         assert set(pending_receipt) == {"isError", "content"} and not pending_receipt["isError"]
         pending = json.loads(pending_receipt["content"][0]["text"])
         assert pending["local_record"] is None and pending["pending_local"] == 1 and pending["local_retry"]
-        rejected_capture = call_tool("capture_research", token, category="result",
+        rejected_capture = call_tool("capture_research", meta, category="result",
                                      title="Missing evidence", summary="This result needs provenance.", sources=[])
         assert rejected_capture["isError"] and set(rejected_capture) == {"isError", "content"}
         assert "need evidence references" in rejected_capture["content"][0]["text"]
@@ -288,11 +305,14 @@ def main():
         assert (lookup["record_id"], lookup["summary"], lookup["sources"], lookup["linked_records"]) == (
             record, summary.strip(), sources, [origin],
         )
-        # A query works on its first call, even without an executable or a model.
-        keyword = call_tool("lookup_research", reader, query="REFERENCES READBACK", mode="hybrid", limit=1)
+        # Recent receipts survive an outage. Keyword search must be backed by Protocol.
+        offline = call_tool("lookup_research", reader, query="REFERENCES READBACK")
+        assert offline["isError"] and "unavailable" in offline["content"][0]["text"]
+        config.write_text(json.dumps({"nao": str(NAO), "projects": projects}))
+        keyword = call_tool("lookup_research", reader, query="REFERENCES READBACK", limit=1)
         assert not keyword["isError"] and "structuredContent" not in keyword
         matches = json.loads(keyword["content"][0]["text"])
-        assert matches["mode"] == "lexical" and matches["source"] == "codex_archive_receipts"
+        assert matches["mode"] == "protocol_search" and matches["source"] == "codex_archive_receipts"
         assert matches["coverage"] == "limited" and matches["limited_coverage"] and "head" not in matches
         assert [hit["record_id"] for hit in matches["hits"]] == [record]
         assert not matches["hits"][0]["exact_id"]
@@ -316,13 +336,14 @@ def main():
         assert tool("show_research", reader, limit=True)[0]
         assert tool("show_research", reader, lab="other")[0]
         config.write_text(json.dumps({"nao": str(NAO), "projects": projects}))
-        expired = token
-        token = token_for(work, "repository-session", "offline-retry")
+        expired = meta
+        meta = context_for(work, "repository-session", "offline-retry")
+        assert not call_tool("select_lab", meta, lab="default")["isError"]
         rejected = call_tool("capture_research", expired, category="method",
                              title="Expired", summary="A previous turn cannot write.", sources=[])
         assert rejected["isError"] and "structuredContent" not in rejected and "_meta" not in rejected
         assert tool("show_research", expired)[0]
-        recovered = json.loads(tool("research_status", token)[1])
+        recovered = json.loads(tool("retry_research_delivery", meta)[1])
         assert recovered["pending_local"] == 0
         assert show_local(lab, recovered["local_record"])["subject"] == "Deferred locally"
         assert call_tool("show_research", reader)["structuredContent"]["records"][0]["record_id"] == (
@@ -337,16 +358,11 @@ def main():
             "other-research": {**projects["desk-research"], "archive_scope": "desk-research", "search_head": other_head},
         }
         config.write_text(json.dumps({"nao": str(NAO), "projects": renamed}))
-        for turn, prompt in (
-            ("spoken-project", "und im other research?"),
-            ("explicit-project", "/project other-research\n/lab default\nShow the latest record."),
-        ):
-            context = hook("UserPromptSubmit", work, "reader-session", turn_id=turn, prompt=prompt)[
-                "hookSpecificOutput"]["additionalContext"]
-            assert "Naome project repo." in context
-            assert '"other-research":["default"]' in context
+        assert not call_tool("select_lab", reader, lab="default")["isError"]
+        for turn in ("renamed-project", "explicit-project"):
             previous = reader
-            reader = re.search(r"binding_token ([A-Za-z0-9_-]+)", context)[1]
+            reader = context_for(work, "reader-session", turn)
+            assert not call_tool("select_lab", reader, lab="default")["isError"]
             assert tool("show_research", previous)[0]
             own = call_tool("show_research", reader)["structuredContent"]
             assert own["project"] == "repo" and own["records"][0]["record_id"] == recovered["local_record"]
@@ -387,9 +403,9 @@ def main():
             assert not explicit["isError"]
             report = json.loads(explicit["content"][0]["text"])
             assert report["source"] == source and "head" not in report and report["limited_coverage"]
-            assert report["hits"][0]["record_id"] == latest
-        selected_card = call_tool("show_research", reader, query=latest, source=source)
-        assert selected_card["structuredContent"]["record_id"] == latest
+            assert not report["hits"], "A receipt filter must not bypass the configured pin."
+        selected_card = call_tool("show_research", reader, query=record, source=source)
+        assert selected_card["structuredContent"]["record_id"] == record
         assert json.loads(selected_card["content"][0]["text"])["source"] == source
         foreign_receipt = call_tool("lookup_research", reader, query=other_record, source=source)
         assert json.loads(foreign_receipt["content"][0]["text"])["hits"] == []
@@ -405,14 +421,12 @@ def main():
 
         invalid = {**renamed, "other-research": {**renamed["other-research"], "default_lab": "absent"}}
         config.write_text(json.dumps({"nao": str(NAO), "projects": invalid}))
-        reader = token_for(work, "reader-session", "invalid-neighbor")
+        reader = context_for(work, "reader-session", "invalid-neighbor")
         assert call_tool("show_research", reader)["structuredContent"]["project"] == "repo"
         failed, error = tool("show_research", reader, **other_target)
         assert failed and "other-research" in error and "default_lab" in error, error
-        own_config_error = hook("UserPromptSubmit", desk, "desk-session", turn_id="invalid-own")[
-            "hookSpecificOutput"]["additionalContext"]
+        own_config_error = tool("research_status", metadata(desk, "desk-session", "invalid-own"))[1]
         assert "other-research" in own_config_error and "default_lab" in own_config_error
-        assert "binding_token " not in own_config_error
 
         config.write_text(json.dumps({"nao": str(NAO), "projects": projects}))
 
@@ -426,39 +440,21 @@ def main():
         git("init", "-q", str(nested))
         ambiguous = {**projects, "linked-research": {"workspace": str(linked), "lab": str(lab)}}
         config.write_text(json.dumps({"nao": str(NAO), "projects": ambiguous}))
-        assert hook("UserPromptSubmit", work, "ambiguous-workspace") == {}
-        assert hook("UserPromptSubmit", linked, "ambiguous-workspace") == {}
+        for location in (work, linked):
+            assert tool("lookup_research", metadata(location, "ambiguous-workspace"))[0]
         config.write_text(json.dumps({"nao": str(NAO), "projects": projects}))
-
-        hook_token = token_for(work, "reader-session", "worktree-hook")
-        event = {"turn_id": "worktree-hook", "tool_name": "Bash", "tool_use_id": "linked",
-                 "tool_input": {}, "tool_response": {"exit_code": 0}}
-        assert hook("PostToolUse", work, "reader-session", **{**event, "tool_use_id": "root"}) == {}
-        assert not call_tool("inspect_research", hook_token, tool_call_id="root")["isError"]
-        assert hook("PostToolUse", linked, "reader-session", **event) == {}
-        quiet = call_tool("inspect_research", hook_token, tool_call_id="linked")
-        quiet_record = json.loads(quiet["content"][0]["text"])
-        assert quiet_record["tool_call_id"] == "linked" and quiet_record["execution_status"] == "succeeded"
-        assert quiet_record["archive_state"] == "journal_only" and quiet_record["record_id"] is None
-        assert call_tool("inspect_research", other_token, tool_call_id="linked")["isError"]
-        assert call_tool("archive_tool_event", other_token, tool_call_id="linked")["isError"]
-        error, promoted = tool("archive_tool_event", hook_token, tool_call_id="linked")
-        promoted = json.loads(promoted)
-        assert not error and promoted["local_record"] and promoted["pending_local"] == 0
-        failed, repeated = tool("archive_tool_event", hook_token, tool_call_id="linked")
-        assert not failed and json.loads(repeated) == promoted
-        failed = hook("PostToolUse", linked, "reader-session", **{**event, "tool_use_id": "failure",
-                                                                   "tool_response": {"exit_code": 1}})
-        assert "NAOME journal recorded failed tool call failure" in json.dumps(failed)
-        unknown = hook("PostToolUse", linked, "reader-session", **{**event, "tool_use_id": "unknown",
-                                                                    "tool_response": {}})
-        assert unknown == {}
-        status = call_tool("inspect_research", hook_token, tool_call_id="unknown")
-        assert not status["isError"] and json.loads(status["content"][0]["text"])["execution_status"] == "unknown"
-        assert hook("PostToolUse", nested, "reader-session", **{**event, "tool_use_id": "nested"}) == {}
-        assert hook("PostToolUse", desk, "reader-session", **{**event, "tool_use_id": "other"}) == {}
-        for rejected in ("nested", "other"):
-            assert call_tool("inspect_research", hook_token, tool_call_id=rejected)["isError"]
+        linked_context = context_for(linked, "reader-session", "worktree")
+        assert json.loads(tool("research_status", linked_context)[1])["project"] == "repo-research"
+        assert tool("lookup_research", metadata(nested, "nested"))[0]
+        # An enrollment for a plain folder must not absorb new Git projects inside it.
+        folder = desk / "notes"
+        folder.mkdir()
+        assert value(env, "research_status", meta=metadata(folder, "folder"))["project"] == "desk-research"
+        git("init", "-q", str(folder))
+        assert not value(env, "lookup_research", meta=metadata(folder, "unrelated-repo"),
+                         topic="latency")["automatic_research"]
+        assert tool("capture_research", metadata(desk, "reader-session", "other"),
+                    category="method", title="Wrong lab", summary="Wrong workspace")[0]
 
         print("PASS: local archives, journal recovery, scoped reads, worktree routing and MCP cards.")
 

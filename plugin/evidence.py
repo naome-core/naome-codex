@@ -1,11 +1,13 @@
 """Translate Codex research into native Protocol documents and typed edges."""
 
-import json
 import math
 import re
 
-ID = re.compile(r"1:[012]:[0-9a-f]{64}\Z")
-RECORD_ID = r"^1:0:[0-9a-f]{64}$"
+import wire_json
+
+ID = re.compile(r"^1:[01]:[0-9a-f]{64}$")
+RECORD_TOKEN = r"1:0:[0-9a-f]{64}"
+RECORD_ID = rf"^{RECORD_TOKEN}$"
 OUTCOME_CODE = r"^[a-z][a-z0-9_-]{0,31}$"
 MAX_CONTRAST_OUTCOMES = 8
 MAX_CONTRAST_HYPOTHESES = 6
@@ -17,7 +19,7 @@ KINDS = {
 ROLES = ("question", "plan", "claim", "occurrence", "reading", "evidence", "source-input",
          "source-version", "target", "previous-version", "replacement-reading", "references")
 TARGET_KINDS = {"question": {"question"}, "plan": {"plan"}, "claim": {"claim"},
-                "reading": {"occurrence"}, "occurrence": {"occurrence"}}
+                "reading": {"occurrence"}, "occurrence": {"occurrence"}, "selector-profile": {"profile"}}
 SUPPORT_ROLES = {"reading", "occurrence", "evidence", "source-input"}
 CONTEXT_KINDS = {"question", "plan", "claim", "notice"}
 TEXT = {"type": "string", "minLength": 1, "maxLength": 500}
@@ -32,16 +34,10 @@ def pair(item):
     return {"type": "array", "items": item, "minItems": 2, "maxItems": 2}
 
 
-ROWS = object_schema({
-    "ranges": {"type": "array", "items": pair({"type": "integer", "minimum": 0, "maximum": 2**64 - 1}),
-               "minItems": 1, "maxItems": 32},
-    "columns": {"type": "array", "items": TEXT, "minItems": 1, "maxItems": 32, "uniqueItems": True},
-}, ["ranges"])
-TIME = object_schema({"start": INTEGER, "end": INTEGER, "time_basis": TEXT, "mode": TEXT},
-                     ["start", "end", "time_basis", "mode"])
-COVERAGE_SCHEMA = {"oneOf": [object_schema({"profile": {"const": profile}, "selector": selector},
-                                          ["profile", "selector"])
-                             for profile, selector in (("table-rows", ROWS), ("instrument-time", TIME))]}
+COVERAGE_SCHEMA = object_schema({
+    "profile": {"type": "string", "pattern": RECORD_ID, "description": "Selector program in input_head."},
+    "selector": {"description": "Protocol value interpreted by that program."},
+}, ["profile", "selector"])
 MEASUREMENTS = [
     {"quantity": TEXT, "value": {"type": "number"}, "unit": TEXT},
     {"gauge": TEXT, "positions": pair(INTEGER), "mode": TEXT, "event": INTEGER, "unit": TEXT, "source": TEXT},
@@ -58,10 +54,13 @@ DESIGN = object_schema({
 EVALUATION = object_schema({
     "outcome": {"enum": ["supported", "refuted", "inconclusive", "descriptive"]},
     "basis": {**TEXT, "description": "How the evidence bears on the plan's criterion."},
+    "change": {**TEXT, "description": "What this result adds or revises compared with the earlier evidence."},
     "limits": {**TEXT, "description": "Material uncertainty, assumptions, or competing explanations."},
     "next_check": {**TEXT, "description": "The smallest useful check still open, when there is one."},
     "observed_outcome": {"type": "string", "pattern": OUTCOME_CODE, "description": "Observed code from the cited plan's contrast."},
 }, ["outcome", "basis", "limits"])
+METHOD_LINKS = {"motivated_by": "motivating evidence", "revises": "revises method",
+                "compares": "compares with"}
 CONTRAST = object_schema({
     "outcomes": {"type": "object", "propertyNames": {"pattern": OUTCOME_CODE}, "additionalProperties": TEXT,
                  "minProperties": 2, "maxProperties": MAX_CONTRAST_OUTCOMES},
@@ -200,33 +199,17 @@ def signed(value):
 
 
 def coverage(value):
-    if not isinstance(value, dict) or set(value) != {"profile", "selector"} or not isinstance(value["selector"], dict):
-        raise ValueError("Provide a coverage profile and selector.")
-    selector = value["selector"]
-    if value["profile"] == "table-rows" and selector.keys() <= {"ranges", "columns"}:
-        ranges = selector.get("ranges")
-        if (isinstance(ranges, list) and 1 <= len(ranges) <= 32
-                and all(isinstance(r, list) and len(r) == 2 and all(type(n) is int for n in r)
-                        and 0 <= r[0] < r[1] < 2**64 for r in ranges)
-                and all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:]))):
-            if "columns" not in selector:
-                return value
-            columns = selector["columns"]
-            if (isinstance(columns, list) and 1 <= len(columns) <= 32 and all(map(text_field, columns))
-                    and len(set(columns)) == len(columns)):
-                return {"profile": "table-rows", "selector": {"ranges": ranges, "columns": sorted(columns)}}
-    if (value["profile"] == "instrument-time" and set(selector) == set(TIME["required"])
-            and all(signed(selector[k]) for k in ("start", "end")) and selector["start"] < selector["end"]
-            and all(text_field(selector[k]) for k in ("time_basis", "mode"))):
-        return value
-    raise ValueError("Invalid selector. Use ordered half-open table row ranges or an instrument time interval.")
+    if (not isinstance(value, dict) or set(value) != {"profile", "selector"}
+            or not isinstance(value["profile"], str) or not re.fullmatch(RECORD_ID, value["profile"])):
+        raise ValueError("Provide the Protocol selector program ID and its selector value.")
+    return value
 
 
 def measurement(value):
     if isinstance(value, dict):
         if set(value) == set(MEASUREMENTS[0]) and all(text_field(value[k]) for k in ("quantity", "unit")):
             n = value["value"]
-            if signed(n) or (type(n) is float and math.isfinite(n)):
+            if signed(n) or (isinstance(n, (float, wire_json.DecimalToken)) and math.isfinite(n)):
                 return value
         if set(value) == set(MEASUREMENTS[1]) and all(text_field(value[k]) for k in ("gauge", "mode", "unit", "source")):
             positions = value["positions"]
@@ -252,8 +235,12 @@ def research_inputs(arguments, category):
         if "coverage" in item:
             if role != "source-input":
                 raise ValueError("Only source-input links accept coverage.")
-            edge["qualifier"] = json.dumps(coverage(item["coverage"]), sort_keys=True, separators=(",", ":"))
+            region = coverage(item["coverage"])
+            edge["qualifier"] = wire_json.dumps(region, sort_keys=True, ensure_ascii=True)
+            inputs.append({"role": "selector-profile", "target": region["profile"]})
         inputs.append(edge)
+    if "coverage" in arguments:
+        inputs.append({"role": "selector-profile", "target": coverage(arguments["coverage"])["profile"]})
     return sorted({(edge["role"], edge["target"], edge.get("qualifier", "")): edge for edge in inputs}.values(),
                   key=lambda edge: (edge["role"], edge["target"], edge.get("qualifier", "")))
 
@@ -284,19 +271,11 @@ def research_fields(category, arguments, inputs, summary):
             raise ValueError("Correction coverage requires a source-version and evidence.")
         fields["coverage"] = coverage(arguments["coverage"])
     if category in {"observation", "measurement", "result"} and not (
-        arguments["sources"] or {"measurement_file", "artifact_file"} & arguments.keys()
+        arguments.get("sources") or {"measurement_file", "artifact_file"} & arguments.keys()
         or roles.intersection(SUPPORT_ROLES | {"references"})
     ):
         raise ValueError("Observations, measurements and results need evidence references.")
     return fields
-
-
-def execution_status(fields):
-    if fields.get("isError") is True or type(fields.get("exit_code")) is int and fields["exit_code"] != 0:
-        return "failed"
-    if fields.get("isError") is False or type(fields.get("exit_code")) is int:
-        return "succeeded"
-    return "unknown"
 
 
 def reading_value(document):
@@ -319,19 +298,35 @@ def scalar_agrees(assertion, reading):
 REFUTED_ASSERTION = "The cited measurement refutes this assertion. Inspect the reading before recording a claim."
 
 
-def assertion_statement(assertion, reading):
+class RefutedAssertion(ValueError):
+    def __init__(self):
+        super().__init__(REFUTED_ASSERTION)
+
+
+def validate_assertion(assertion):
     if isinstance(assertion, dict) and set(assertion) == {"difference_above", "unit"}:
         if not signed(assertion["difference_above"]) or not text_field(assertion["unit"]):
             raise ValueError("A difference threshold needs a signed integer and a unit.")
-        statement = f"The final reading minus the initial reading exceeds {assertion['difference_above']} {assertion['unit']}."
-    else:
-        assertion = measurement(assertion)
-        if "quantity" not in assertion:
-            raise ValueError("Use a quantity, value and unit for an equality claim.")
-        statement = f"{assertion['quantity']} = {assertion['value']} {assertion['unit']}"
-        if not scalar_agrees(assertion, reading):
-            raise ValueError(REFUTED_ASSERTION)
-    return statement
+    elif "quantity" not in measurement(assertion):
+        raise ValueError("Use a quantity, value and unit for an equality claim.")
+
+
+def assertion_statement(assertion):
+    validate_assertion(assertion)
+    if "difference_above" in assertion:
+        return f"The final reading minus the initial reading exceeds {assertion['difference_above']} {assertion['unit']}."
+    return f"{assertion['quantity']} = {assertion['value']} {assertion['unit']}"
+
+
+def bind_assertion(fields, inputs, assertion, reading):
+    fields["assertion"] = assertion
+    if "difference_above" in assertion:
+        fields.update(predicate="raw-change-above", threshold=assertion["difference_above"], unit=reading["unit"],
+                      gauge=reading["gauge"], mode=reading["mode"], event=reading["event"])
+        # A checked argument binds the exact reading, the proposition binds the measured event.
+        for edge in inputs:
+            if edge["role"] == "reading":
+                edge.update(role="occurrence", qualifier="initial-reading")
 
 
 def record_details(document):

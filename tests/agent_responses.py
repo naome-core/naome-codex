@@ -2,11 +2,10 @@
 
 import argparse
 import json
-import os
 import tempfile
 from pathlib import Path
 
-from integration import NAO, call, cli, initialize, prompt
+from integration import NAO, call, cli, environment, initialize, start_turn
 
 
 def check(root, codec):
@@ -19,11 +18,11 @@ def check(root, codec):
         cfg.write_text(json.dumps({"nao": str(NAO), "projects": {"timing": project}}))
 
     configure()
-    env = dict(os.environ, NAOME_CODEX_CONFIG=str(cfg), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
-    token, _ = prompt(env, work, "experiment", "initial")
+    env = environment(cfg)
+    meta, _ = start_turn(env, work, "experiment", "initial")
 
     def response(name, **args):
-        reply = call(env, name, binding_token=token, **args)
+        reply = call(env, name, meta=meta, **args)
         assert not reply["isError"], reply
         return reply["content"][0]["text"]
 
@@ -70,7 +69,7 @@ def check(root, codec):
     assert notice in short["review"]["notices"]
     project["search_head"] = cli(lab, "snapshot", "Lookup")
     configure()
-    short, detail = pair("lexical-hits", "lookup_research", query="latency", mode="lexical", limit=5)
+    short, detail = pair("subject-hits", "lookup_research", query="Baseline latency", limit=5)
     assert short["scope"] == "timing" and short["head"] == project["search_head"] and short["coverage"] == "complete"
     assert short["hits"] and [h["record_id"] for h in short["hits"]] == [h["record_id"] for h in detail["hits"]]
     assert all("links" not in row for row in short["hits"]) and "links" in detail["hits"][0]
@@ -79,10 +78,10 @@ def check(root, codec):
     for i in range(65):
         doc.write_text(json.dumps({"kind": "occurrence", "subject": f"Control {i}", "scope": "timing", "fields": {}, "inputs": []}))
         cli(lab, "put", doc)
-    project["search_head"] = cli(lab, "snapshot", "Incomplete index")
+    project["search_head"] = cli(lab, "snapshot", "Paged discovery")
     configure()
-    partial = json.loads(response("lookup_research", query="nonexistentkeyword", mode="lexical"))
-    assert partial["hits"] == [] and partial["coverage"] == "index_incomplete" and partial["index_complete"] is False
+    partial = json.loads(response("lookup_research", kind="occurrence", limit=2))
+    assert len(partial["hits"]) == 2 and partial["coverage"] == "limited" and partial["after"]
     assert partial["head"] == project["search_head"] and partial["scope"] == "timing"
     lab.rename(root / "offline")
     short, detail = pair("queued-write", "capture_research", category="method", title="Second timing probe",

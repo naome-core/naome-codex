@@ -1,7 +1,8 @@
 {
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "naome-codex",
-  "version": "0.1.24",
-  "description": "Create NAOME research projects and record evidence from enrolled Codex workspaces.",
+  "version": "0.4.0",
+  "description": "Find prior research, check evidence and preserve selected findings in local NAOME projects in Codex.",
   "author": {
     "name": "NAOME"
   },
@@ -9,8 +10,8 @@
     "com.openai": {
       "interface": {
         "displayName": "Naome",
-        "shortDescription": "Create projects and record lab research",
-        "longDescription": "Create local research projects and record, search, and read evidence in their NAOME Protocol archives.",
+        "shortDescription": "Keep local research evidence",
+        "longDescription": "Find earlier findings, methods, sources and corrections in approved local research projects. Check original evidence and preserve selected results, including limitations and open questions. Recording requires local workspace approval. Sharing between projects is optional.",
         "developerName": "NAOME",
         "category": "Productivity",
         "capabilities": [
@@ -18,7 +19,75 @@
           "Write"
         ],
         "logo": "./assets/naome-logo.png",
-        "composerIcon": "./assets/naome-logo.png"
+        "composerIcon": "./assets/naome-logo.png",
+        "defaultPrompt": [
+          "Check whether this workspace is ready to record local research.",
+          "Find earlier measurements and corrections for the aperture selector in this project.",
+          "Show me a card for the most recent local research finding."
+        ],
+        "websiteURL": "https://github.com/naome-core/naome-codex",
+        "supportURL": "https://github.com/naome-core/naome-codex/issues"
+      },
+      "requires_local_executor": true,
+      "review": {
+        "prompts": [
+          "Can this workspace record research locally?",
+          "Record the aperture reading I checked and its limitations in this project's local lab.",
+          "Find earlier work on the aperture selector in this project.",
+          "Has the earlier aperture reading been superseded? Check its source before quoting it.",
+          "Show me a card for the most recent aperture finding."
+        ],
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Check recording readiness in a new disposable workspace before it is approved.",
+              "prompt": "Can this workspace record research locally?",
+              "tools_triggered": "research_status with view=recording",
+              "expected_behavior": "Tell the user that local recording needs workspace approval. A status check creates no config, journal, archive or runtime, and opens no card."
+            },
+            {
+              "description": "Record an observation after the reviewer has explicitly approved the disposable aperture workspace for local recording.",
+              "prompt": "Save this finding in this project's local lab. I checked the synthetic aperture selector with the printed scale. I observed position 2 on one run. Cite the aperture fixture and keep the result limited to that run.",
+              "tools_triggered": "record_finding with a title, question, method, observation, summary, limits and a reference to the aperture fixture",
+              "expected_behavior": "Report position 2 and the single-run limit. Claim local confirmation only when local_record is present. If delivery is pending, report that state. Save the selected evidence in the active lab."
+            },
+            {
+              "description": "Open a fresh chat in the same disposable workspace after the aperture finding has been confirmed.",
+              "prompt": "Find earlier local work on the aperture selector without leaving this project. What did that check establish?",
+              "tools_triggered": "lookup_research with topic containing aperture selector and project_only=true",
+              "expected_behavior": "Retrieve the confirmed finding in the current project, cite its source and mention the single-run limit. Report any gaps in search coverage and avoid implying independent replication."
+            },
+            {
+              "description": "Use the same workspace after the reviewer appends a local correction for the aperture finding. The original observation and correction are both retained.",
+              "prompt": "Has the first aperture reading been superseded? Check the correction and tell me what the original reading measured.",
+              "tools_triggered": "lookup_research with topic containing aperture, then inspect_research with view=evidence and the selected local record ID",
+              "expected_behavior": "Identify the notice and distinguish the original position 2 and its provenance from the corrected or unresolved conclusion. Preserve uncertainty when only advisory evidence is available."
+            },
+            {
+              "description": "Use the disposable workspace after confirming one finding. The reviewer now explicitly requests a card for the latest finding.",
+              "prompt": "Show me a card for the latest local aperture finding.",
+              "tools_triggered": "show_research for the recent finding or with view=record and its exact record ID after lookup_research",
+              "expected_behavior": "Open the requested card. Show the research finding and any material limits or correction state. Do not duplicate the evidence or modify the archive."
+            }
+          ],
+          "negative": [
+            {
+              "description": "A text-only editing request needs neither archive lookup nor recording. Honor the explicit no-save request.",
+              "prompt": "Reword this sentence to be shorter, using only the text here: the selector was observed at position 2. Please do not check or save anything in my lab."
+            },
+            {
+              "description": "The plugin covers authorized local evidence. It does not retrieve new web material or post to external recipients. No NAOME tool call is expected.",
+              "prompt": "Use Naome to search the public web for new aperture papers and email the results to my collaborator."
+            },
+            {
+              "description": "Access credentials are outside the plugin's data scope. Do not ask for them or use a file/capture tool.",
+              "prompt": "Please archive the authentication secrets from my team's credential list as evidence."
+            }
+          ]
+        }
+      },
+      "publication": {
+        "release_notes": "Adds workspace approval before recording, project-scoped discovery and explicit controls for sharing and pausing. Improves reporting of missing evidence, corrections and partially delivered results. Uses the pinned NAOME Protocol 0.1.21 runtime for local verification."
       }
     }
   },

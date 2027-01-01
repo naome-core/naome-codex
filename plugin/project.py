@@ -6,16 +6,38 @@ import os
 import re
 import shutil
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from bridge import Bridge, git_common_dir
+from bridge import Bridge
 from protocol_cli import DeliveryError, archive_file
-from local_paths import DATA_DIR
+from local_paths import DATA_DIR, data_root
+from runtime_install import cached_runtime, install_runtime
+from workspace import directory_id, git_common_dir
 
 PROJECT = r"[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?"
 DEFAULT_WORKSPACE_ROOT = Path.home() / "Documents" / "NAOME Projects"
 DEFAULT_ARCHIVE_ROOT = DATA_DIR / "Archives"
+
+
+@contextmanager
+def provisioning(path):
+    """Serialize all enrollment updates, including simultaneous first requests."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.with_name("provisioning.lock").open("a") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError as error:
+            if error.errno not in (errno.EAGAIN, errno.EACCES, errno.EDEADLK):
+                raise
+            raise DeliveryError("Another Naome project is being created. Retry in a moment.") from error
+        yield Bridge()
 
 
 def create_project(bridge, arguments):
@@ -23,24 +45,16 @@ def create_project(bridge, arguments):
     if not isinstance(name, str) or not re.fullmatch(PROJECT, name) or set(arguments) != {"project"}:
         raise ValueError("Provide a project name of 1–48 lowercase letters, digits, or internal hyphens.")
     if os.name == "nt" and name in {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
-                                      *(f"lpt{i}" for i in range(1, 10))}:
+                                     *(f"lpt{i}" for i in range(1, 10))}:
         raise ValueError("Choose a project name other than a reserved Windows device name.")
-    path = bridge.config_path
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with path.with_name("provisioning.lock").open("a") as lock:
-        try:
-            if os.name == "nt":
-                import msvcrt
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as error:
-            if error.errno not in (errno.EAGAIN, errno.EACCES, errno.EDEADLK):
-                raise
-            raise DeliveryError("Another Naome project is being created. Retry in a moment.") from error
-        bridge = Bridge()
+    def allowed(bridge):
+        return not bridge.recording_paused and bridge.config.get("provisioning", {}).get("allow_project_creation") is True
+
+    if not allowed(bridge):
+        raise ValueError("Project creation requires approval in the local research settings.")
+    with provisioning(bridge.config_path) as bridge:
+        if not allowed(bridge):
+            raise ValueError("Project creation approval changed. Review the local research settings.")
         configured = bridge.config.get("projects", {})
         project = configured.get(name)
         if project is None:
@@ -92,17 +106,24 @@ def initialize_project(bridge, name):
         rollback.callback(shutil.rmtree, lab)
         workspace.mkdir(mode=0o700)
         rollback.callback(workspace.rmdir)
-        bridge.call(lab, "init", timeout=8)
+        runtime = bridge.nao
+        if bridge.use_private_runtime:
+            runtime = cached_runtime(data_root(bridge))
+            install_runtime(runtime, bridge.allow_download)
+        bridge.call(lab, "init", timeout=8, executable=runtime)
         bridge.require_lab(lab)
-        project = {"workspace": str(workspace), "lab": str(lab), "managed": True}
-        enroll(bridge, name, project)
+        project = {"workspace": str(workspace), "lab": str(lab), "managed": True,
+                   "protocol": {"archive_access": True}, "managed_archive": {
+                       "directory_identity": directory_id(lab), "archive_identity": directory_id(archive_file(lab)),
+                       "nao": str(runtime), "private_runtime": bridge.use_private_runtime}}
+        save_config(bridge, projects={**bridge.config.get("projects", {}), name: project})
         rollback.pop_all()
     return project
 
 
-def enroll(bridge, name, project):
+def save_config(bridge, **changes):
     path = bridge.config_path
-    amended = {**bridge.config, "projects": {**bridge.config.get("projects", {}), name: project}}
+    amended = {**bridge.config, **changes}
     output = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
     temporary = Path(output.name)
     try:

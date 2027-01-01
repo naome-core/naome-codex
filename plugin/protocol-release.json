@@ -1,6 +1,10 @@
 {
-  "protocol_version": "0.1.13",
-  "macos_arm64_sha256": "c43353c4904832893dad4d3b54d0642d219eff31af67f0bf099aaf50eda9b73e",
-  "windows_x64_sha256": "019ca4b0e53815a3c5fa365a8f9b5268386501d90c7e4e31a0adcf79868be037",
-  "linux_x64_sha256": "72d5be4e1063cb834ae90d6f0e668f7a93958e9028879be8db2f84298b7b7656"
+  "commit": "9619f738967fb2315603d747a7a9e720616bb5d5",
+  "protocol_version": "0.1.21",
+  "specification_id": "1:1:d6167cfc8c3c9a9c1e5e88c48137bfff8b2714aa1e314b771e2b4ca741c56547",
+  "profile": "1:1:48cbf2fa3d839164400f6baf3618033b5ab740a5a0d7a868a7ff347207b29546",
+  "executables": {
+    "aarch64-apple-darwin": "aaec8ab95b46cb83e9925c383b65d2348bdb859fae2b6649c2e04254ac2d7cc0"
+  },
+  "macos_arm64_sha256": "dd787ebb1b728591209ac8e00380b3e24d5ae32fa23070ee35d81e786a163191"
 }

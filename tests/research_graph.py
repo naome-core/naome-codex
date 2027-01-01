@@ -1,11 +1,11 @@
-"""Record and inspect an evolving study through hooks, MCP and the released Protocol CLI."""
+"""Record and inspect an evolving study through MCP and the released Protocol CLI."""
 
 import json
-import os
 import tempfile
 from pathlib import Path
 
-from integration import NAO, call, cli, initialize, instrument_cli, invoke, prompt, value
+from native_lab import unadmitted_selector
+from integration import NAO, call, cli, environment, initialize, instrument_cli, start_turn, value
 
 
 def link(role, target, **kwargs):
@@ -25,15 +25,15 @@ def workflow_records():
             config.write_text(json.dumps(settings), encoding="utf-8")
 
         configure()
-        env = dict(os.environ, NAOME_CODEX_CONFIG=str(config), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
-        token, _ = prompt(env, work, "interdisciplinary", "first")
+        env = environment(config)
+        meta, _ = start_turn(env, work, "interdisciplinary", "first")
 
         def capture(category, title, *, error=False, sources=(), **arguments):
-            return value(env, "capture_research", error=error, binding_token=token, category=category, title=title,
+            return value(env, "capture_research", error=error, meta=meta, category=category, title=title,
                          summary=title, sources=list(sources), **arguments)
 
         def inspect(identifier, **arguments):
-            return value(env, "inspect_research", binding_token=token, record_id=identifier, **arguments)
+            return value(env, "inspect_research", meta=meta, record_id=identifier, **arguments)
 
         first = capture("question", "When did the archive open?")["local_record"]
         second = capture("question", "Who could attend?")["local_record"]
@@ -108,7 +108,7 @@ def workflow_records():
             return rows
 
         verify_workflow()
-        card = call(env, "show_research", binding_token=token, record_id=first, view="question")
+        card = call(env, "show_research", meta=meta, record_id=first, view="question")
         assert card["structuredContent"] == graph
         snapshot = cli(lab, "snapshot", "Read the scientific workflow in Protocol")
         study["search_head"] = snapshot
@@ -148,7 +148,7 @@ def workflow_records():
         assert "unavailable in the approved scope" in inspect(foreign_root, view="question", include_workflow=True, error=True)
 
         revoke = instrument_cli(root / "revoke.py", "import json, sys\nfrom pathlib import Path\n"
-            "if sys.argv[3:4] == ['show']:\n"
+            "if sys.argv[4:5] == ['show']:\n"
             f"    config = Path({str(config)!r})\n"
             "    settings = json.loads(config.read_text())\n"
             "    settings['projects']['study']['search_scope'] = 'foreign'\n"
@@ -179,11 +179,11 @@ def authored_contrasts():
         study = {"workspace": str(work), "lab": str(lab)}
         settings = {"nao": str(NAO), "projects": {"study": study}}
         cfg.write_text(json.dumps(settings), encoding="utf-8")
-        env = dict(os.environ, NAOME_CODEX_CONFIG=str(cfg), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
-        token, _ = prompt(env, work, "rivals", "research")
+        env = environment(cfg)
+        meta, _ = start_turn(env, work, "rivals", "research")
 
         def capture(category, title, *, sources=(), **kw):
-            return value(env, "capture_research", binding_token=token, category=category, title=title,
+            return value(env, "capture_research", meta=meta, category=category, title=title,
                          summary=title, sources=list(sources), **kw)
 
         question = capture("question", "Is the margin note contemporary with the archive opening?")["local_record"]
@@ -221,7 +221,7 @@ def authored_contrasts():
         def rows():
             study["search_head"] = cli(lab, "snapshot", "Read the current study")
             cfg.write_text(json.dumps(settings), encoding="utf-8")
-            report = value(env, "inspect_research", binding_token=token, record_id=question, view="question", include_workflow=True)
+            report = value(env, "inspect_research", meta=meta, record_id=question, view="question", include_workflow=True)
             assert "contrast_check_incomplete" not in report["coverage_reasons"], report
             assert report["coverage_reasons"] == [], report
             return {row["record_id"]: row for row in report["records"]}
@@ -230,7 +230,7 @@ def authored_contrasts():
             assert by_id[strong_plan]["contrast"] == contrast
             assert by_id[weak_plan]["contrast"] == weak
 
-        journal = value(env, "inspect_research", binding_token=token, record_id=question, view="question", include_workflow=True)
+        journal = value(env, "inspect_research", meta=meta, record_id=question, view="question", include_workflow=True)
         assert journal["limited_coverage"] and "codex_receipts_only" in journal["coverage_reasons"]
         check_plans({row["record_id"]: row for row in journal["records"]})
         check_plans(rows())
@@ -269,7 +269,7 @@ def authored_contrasts():
         study["search_head"] = cli(lab, "snapshot", "Include the peer plan")
         cfg.write_text(json.dumps(settings), encoding="utf-8")
         assert "belong to this question" in result("Reject unrelated predictions", peer, early, "early", error=True)
-        graph = value(env, "inspect_research", binding_token=token, record_id=question, view="question", include_workflow=True)
+        graph = value(env, "inspect_research", meta=meta, record_id=question, view="question", include_workflow=True)
         assert "contrast_check_incomplete" in graph["coverage_reasons"]
         forged = next(row for row in graph["records"] if row["record_id"] == peer)
         assert "contrast" not in forged
@@ -291,19 +291,19 @@ def pinned_input_scope():
         local, peer = put("study"), put("peer")
         project = {"workspace": str(work), "lab": str(lab), "search_head": cli(lab, "snapshot", "Both scopes")}
         settings = {"nao": str(NAO), "projects": {"study": project}}
-        env = dict(os.environ, NAOME_CODEX_CONFIG=str(cfg), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
+        env = environment(cfg)
 
         def configure():
             cfg.write_text(json.dumps(settings))
 
         configure()
-        token, _ = prompt(env, work, "scope", "write")
+        meta, _ = start_turn(env, work, "scope", "write")
 
         def inspect(record):
-            return call(env, "inspect_research", binding_token=token, record_id=record, view="record")
+            return call(env, "inspect_research", meta=meta, record_id=record, view="record")
 
         def cite(record, title):
-            return call(env, "capture_research", binding_token=token, category="observation", title=title,
+            return call(env, "capture_research", meta=meta, category="observation", title=title,
                         summary="Checked the source observation.", sources=[], inputs=[link("evidence", record)])
 
         assert not inspect(local)["isError"] and not cite(local, "Default scope")["isError"]
@@ -321,7 +321,7 @@ def pinned_input_scope():
 
         # Revoke the scope after the tool selected it and before it reads the document.
         wrapper = instrument_cli(root / "revoke.py", "import json, sys\nfrom pathlib import Path\n"
-            "if sys.argv[3:4] == ['show']:\n"
+            "if sys.argv[4:5] == ['show']:\n"
             f"    config = Path({str(cfg)!r})\n"
             "    settings = json.loads(config.read_text())\n"
             "    settings['projects']['study']['search_scope'] = 'study'\n"
@@ -330,15 +330,9 @@ def pinned_input_scope():
         configure()
         revoked = cite(peer, "Scope revoked during read")
         assert revoked["isError"] and "changed while the query was running" in revoked["content"][0]["text"]
-        recent = value(env, "lookup_research", binding_token=token, limit=10)
+        recent = value(env, "lookup_research", meta=meta, limit=10)
         assert [row["title"] for row in recent["records"]] == ["Explicit scope", "Default scope"]
     print("PASS: typed inputs and reads share snapshot validation and reject revoked scope.")
-
-
-def span(start, end):
-    return {"profile": "instrument-time", "selector": {
-        "start": start, "end": end, "time_basis": "sample-clock", "mode": "axial",
-    }}
 
 
 def main():
@@ -356,38 +350,42 @@ def main():
             config.write_text(json.dumps(settings))
 
         configure()
-        env = {**os.environ, "NAOME_CODEX_CONFIG": str(config), "NAOME_CODEX_STATE": str(root / "journal.sqlite")}
-        token, _ = prompt(env, workspace, "graph", "one")
+        env = environment(config)
+        study["protocol"] = {"archive_access": True}
+        configure()
+        profile, selector_head = unadmitted_selector(lab)
+
+        def span(start, end):
+            return {"profile": profile, "selector": {
+                "start": start, "end": end, "time_basis": "sample-clock", "mode": "axial",
+            }}
+
+        meta, _ = start_turn(env, workspace, "graph", "one")
 
         def record(category, title, **extra):
-            receipt = value(env, "capture_research", binding_token=token, category=category, title=title,
+            receipt = value(env, "capture_research", meta=meta, category=category, title=title,
                             summary=title, sources=extra.pop("sources", []), **extra)
             assert receipt["local_record"] and receipt["pending_local"] == 0, receipt
             return receipt["local_record"]
 
         def inspect(identifier, view="record"):
-            return value(env, "inspect_research", binding_token=token, view=view, record_id=identifier)
+            return value(env, "inspect_research", meta=meta, view=view, record_id=identifier)
 
         q = record("question", "Does the detector drift?")
         plan = record("method", "Compare two positions")
-        hook = {"hook_event_name": "PostToolUse", "cwd": str(workspace), "session_id": "graph", "turn_id": "one",
-                "tool_name": "instrument", "tool_use_id": "readout", "tool_input": {},
-                "tool_response": {"exit_code": 0, "reading": "sensitive raw trace"}}
-        message = invoke(env, "hook", hook)["hookSpecificOutput"]["additionalContext"]
-        assert message == "NAOME journal tool call readout."
-        event = value(env, "archive_tool_event", binding_token=token, tool_call_id="readout")["local_record"]
-        assert "sensitive raw trace" not in json.dumps(inspect(event))
+        event = record("observation", "Instrument readout", sources=["detector.log"])
         assert {e["role"]: e["target"] for e in inspect(event)["inputs"]} == {"question": q, "plan": plan}
 
         source = record("observation", "Original detector log", inputs=[link("evidence", event)])
         reading = {"gauge": "A", "positions": [-1, 12], "mode": "axial", "event": 12, "unit": "um", "source": "log"}
         def measure(title, extent, data):
-            return record("measurement", title, measurement=data, inputs=[link("source-input", source, coverage=extent)])
+            return record("measurement", title, measurement=data, input_head=selector_head,
+                          inputs=[link("source-input", source, coverage=extent)])
 
         measured = measure("Axial displacement", span(10, 15), reading)
         outside = measure("Later temperature", span(20, 30), {"quantity": "temperature", "value": 21.5, "unit": "degC"})
         def displacement(error=False):
-            return value(env, "capture_research", error=error, binding_token=token, category="claim", sources=[],
+            return value(env, "capture_research", error=error, meta=meta, category="claim", sources=[],
                          assertion={"difference_above": 12, "unit": "um"}, inputs=[link("reading", measured)])
         initial = displacement()
         assert initial["review"]["assessment"]["standing"] == "supported", initial
@@ -395,7 +393,7 @@ def main():
         verification = record("observation", "Checked the transcription", sources=["Instrument readback"])
         old_head = cli(lab, "snapshot", "Before correction")
         notice = record("correction", "Samples in the first interval were transcribed incorrectly",
-                        inputs=[link("source-version", source), link("evidence", verification)], coverage=span(11, 13))
+                        inputs=[link("source-version", source), link("evidence", verification)], coverage=span(11, 13), input_head=selector_head)
         generic = record("correction", "Clarify the earlier wording", inputs=[link("target", claim)], sources=["Review note"])
         live = inspect(measured)
         assert live["measurement"] == reading and live["dependents"][0]["record_id"] == claim
@@ -403,18 +401,18 @@ def main():
         assert notice in inspect(claim)["review"]["notices"]
         assert inspect(notice)["coverage"] == span(11, 13)
         assert inspect(generic)["inputs"] == [link("target", claim)]
-        recent = call(env, "show_research", binding_token=token, limit=10)
+        recent = call(env, "show_research", meta=meta, limit=10)
         measurement_card = recent["_meta"]["naome/research-details"][measured]
         assert measurement_card["measurement"] == reading
         assert measurement_card["measurement_display"] == {"positions": ["-1", "12"], "unit": "um"}
 
-        foreign_token, _ = prompt(env, other, "foreign-chat", "one")
-        foreign = value(env, "capture_research", binding_token=foreign_token, category="question",
+        foreign_context, _ = start_turn(env, other, "foreign-chat", "one")
+        foreign = value(env, "capture_research", meta=foreign_context, category="question",
                         title="Foreign question", summary="Private study", sources=[])["local_record"]
-        assert "readable record" in value(env, "capture_research", error=True, binding_token=foreign_token,
+        assert "readable record" in value(env, "capture_research", error=True, meta=foreign_context,
                                           category="hypothesis", title="Cross-project reference", summary="Private finding",
                                           sources=[], inputs=[link("references", q)])
-        foreign_ref = value(env, "capture_research", binding_token=foreign_token, category="hypothesis",
+        foreign_ref = value(env, "capture_research", meta=foreign_context, category="hypothesis",
                             title="Foreign result", summary="Private finding",
                             sources=[], inputs=[link("references", foreign)])["local_record"]
         assert foreign_ref
@@ -426,18 +424,18 @@ def main():
         assert {q, plan, measured, claim} <= rows.keys()
         assert rows[plan]["inputs"] == [link("question", q)]
         assert rows[claim]["review"]["state"] == "needs_review"
-        assert event not in json.dumps(local) and foreign_ref not in json.dumps(local)
+        assert event in json.dumps(local) and foreign_ref not in json.dumps(local)
         assert {notice, generic}.isdisjoint(rows)
-        no_snapshot_card = call(env, "show_research", binding_token=token, view="question", record_id=q)
+        no_snapshot_card = call(env, "show_research", meta=meta, view="question", record_id=q)
         assert not no_snapshot_card["isError"] and no_snapshot_card["structuredContent"] == local
         content = no_snapshot_card["_meta"]["naome/question-content"]
         assert content[q]["summary"] == "Does the detector drift?"
         assert content[measured]["measurement"] == {"positions": ["-1", "12"], "unit": "um"}
-        invalid_question = call(env, "show_research", binding_token=token, view="question", record_id=foreign)
+        invalid_question = call(env, "show_research", meta=meta, view="question", record_id=foreign)
         assert invalid_question["isError"] and foreign not in json.dumps(invalid_question)
         study["search_scope"] = "foreign"
         configure()
-        assert value(env, "inspect_research", error=True, binding_token=token, view="question", record_id=q)
+        assert value(env, "inspect_research", error=True, meta=meta, view="question", record_id=q)
         del study["search_scope"]
         configure()
         for invalid in [
@@ -447,9 +445,9 @@ def main():
             {"category": "claim", "inputs": [link("evidence", foreign)]},
             {"category": "correction", "inputs": [link("source-version", source)]},
             {"category": "measurement", "measurement": {"value": True, "unit": "s", "quantity": "duration"}},
-            {"category": "observation", "inputs": [link("source-input", source, coverage=span(15, 10))]},
+            {"category": "observation", "inputs": [link("source-input", source, coverage={"profile": "instrument-time", "selector": {}})]},
         ]:
-            assert value(env, "capture_research", error=True, binding_token=token, title="Invalid",
+            assert value(env, "capture_research", error=True, meta=meta, title="Invalid",
                          summary="Rejected", sources=["Fixture"], **invalid)
 
         # A foreign record can point at a publicized ID in the same physical archive.
@@ -470,29 +468,30 @@ def main():
         assert {q, plan, event, source, measured, outside, claim, notice} <= ids, graph
         assert graph["limited_coverage"] and "scope_filtered" in graph["coverage_reasons"]
         assert foreign_claim not in json.dumps(graph) and graph["source"] == "protocol_snapshot"
-        notice_card = call(env, "show_research", binding_token=token, record_id=peer_notice)
+        notice_card = call(env, "show_research", meta=meta, record_id=peer_notice)
         assert not notice_card["isError"] and notice_card["structuredContent"]["summary"] == reason
         assert notice_card["_meta"]["naome/research-block"]["summary"] == reason
         impact = inspect(notice, "impact")
-        assert impact["advisory"] and measured in impact["by_kind"]["occurrence"] and claim in impact["by_kind"]["claim"]
-        assert outside in impact["outside_scope"]["occurrence"] and foreign_claim not in json.dumps(impact)
+        unresolved = impact["needs_reassessment"]
+        assert impact["advisory"] and {measured, outside} <= set(unresolved["occurrence"])
+        assert claim in unresolved["claim"] and not impact["outside_scope"] and foreign_claim not in json.dumps(impact)
         assert impact["limited_coverage"] and impact["head"] == head
-        assert value(env, "inspect_research", error=True, binding_token=token, view="question", record_id=foreign)
+        assert value(env, "inspect_research", error=True, meta=meta, view="question", record_id=foreign)
         assert cli(lab, "show", head, measured)["fields"]["positions"] == [-1, 12]
         assert cli(lab, "show", head, notice)["kind"] == "notice"
         study["search_head"] = old_head
         configure()
         assert notice not in json.dumps(inspect(q, "question"))
-        assert value(env, "inspect_research", error=True, binding_token=token, view="impact", record_id=notice)
+        assert value(env, "inspect_research", error=True, meta=meta, view="impact", record_id=notice)
 
-        # A later question, a repeated callback and an offline retry keep their original context.
+        # A later question, a confirmed observation and an offline retry keep their original context.
         assert displacement()["local_record"] == claim
         other_q = record("question", "Second question")
-        assert invoke(env, "hook", hook)["hookSpecificOutput"]["additionalContext"] == f"NAOME observation {event}."
+        assert inspect(event)["inputs"] == [link("question", q), link("plan", plan)]
         assert "correction" in displacement(error=True)
         settings["nao"] = str(root / "absent")
         configure()
-        deferred = value(env, "capture_research", binding_token=token, category="claim", title="Queued claim",
+        deferred = value(env, "capture_research", meta=meta, category="claim", title="Queued claim",
                          summary="One supporting observation.", inputs=[link("occurrence", source)], sources=[])
         assert not deferred["local_record"] and deferred["pending_local"] == 1
         del study["search_head"]
@@ -503,12 +502,13 @@ def main():
         study["search_head"] = old_head
         settings["nao"] = str(NAO)
         configure()
-        token, _ = prompt(env, workspace, "graph", "two")
-        last = value(env, "lookup_research", binding_token=token, detail="full")["records"][0]
+        meta, _ = start_turn(env, workspace, "graph", "two")
+        assert value(env, "retry_research_delivery", meta=meta)["pending_local"] == 0
+        last = value(env, "lookup_research", meta=meta, detail="full")["records"][0]
         assert last["title"] == "Queued claim" and link("question", other_q) in last["inputs"]
         method = record("method", "New turn without an active question")
         assert not inspect(method)["linked_records"]
-        print("PASS: typed research, background hook context, measurements, claims, correction impact, scope and replay.")
+        print("PASS: typed research, study context, measurements, claims, correction impact, scope and replay.")
 
 
 def predecessor_tasks():
@@ -553,14 +553,14 @@ def predecessor_tasks():
         result = put("derivation", "What the register says", {"summary": conclusion}, [link("question", question)])
         pin = cli(lab, "snapshot", "Both assessments")
         settings = {"nao": str(NAO), "projects": {"study": {"workspace": str(work), "lab": str(lab), "search_head": pin}}}
-        env = dict(os.environ, NAOME_CODEX_CONFIG=str(cfg), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
+        env = environment(cfg)
 
         def configure():
             cfg.write_text(json.dumps(settings), encoding="utf-8")
 
         configure()
-        token, _ = prompt(env, work, "reassessment", "question")
-        args = {"binding_token": token, "record_id": question, "view": "question"}
+        meta, _ = start_turn(env, work, "reassessment", "question")
+        args = {"meta": meta, "record_id": question, "view": "question"}
         graph = value(env, "inspect_research", **args)
         rows = {row["record_id"]: row for row in graph["records"]}
         assert "carried_open_tasks" not in rows[prior["id"]]
@@ -584,7 +584,7 @@ def predecessor_tasks():
 
         # Bound only the native question walk. The live CLI still reads the approved snapshot.
         bounded = instrument_cli(root / "bounded.py", "import sys\n"
-            "if sys.argv[3:4] == ['question']:\n"
+            "if sys.argv[4:5] == ['question']:\n"
             "    sys.argv[sys.argv.index('--budget') + 1] = '1'\n")
         settings["nao"] = str(bounded)
         # Multiple candidates at the question make a budget of one incomplete.

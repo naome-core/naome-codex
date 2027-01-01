@@ -7,12 +7,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-from integration import ENTRY, NAO, prompt, value
+from integration import ENTRY, NAO, environment, start_turn, value
 
 
 def configuration_recovery(root):
     config = root / "config.json"
-    env = dict(os.environ, NAOME_CODEX_CONFIG=str(config), NAOME_CODEX_STATE=str(root / "journal.sqlite"))
+    env = environment(config)
     with subprocess.Popen([sys.executable, ENTRY, "mcp"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           encoding="utf-8") as server:
         def request(i, method, params):
@@ -28,7 +28,8 @@ def configuration_recovery(root):
                 assert reply["isError"] and field in reply["content"][0]["text"], reply
             assert request(4, "ping", {}) == {}
             config.write_text(json.dumps({"nao": str(NAO), "provisioning": {
-                "workspace_root": str(root / "workspaces"), "archive_root": str(root / "archives")}}))
+                "allow_project_creation": True, "workspace_root": str(root / "workspaces"),
+                "archive_root": str(root / "archives")}}))
             result = request(5, "tools/call", {"name": "create_project", "arguments": {"project": "recovered"}})
             assert not result["isError"] and json.loads(result["content"][0]["text"])["created"]
         finally:
@@ -43,35 +44,43 @@ def linux_paths(root):
         env.pop(name, None)
     config = root / "config/naome-codex/config.json"
     config.parent.mkdir(parents=True)
-    config.write_text(json.dumps({"nao": str(NAO)}))
+    config.write_text(json.dumps({"nao": str(NAO), "provisioning": {"allow_project_creation": True}}))
     project = value(env, "create_project", project="linux")
     work = root / "Documents/NAOME Projects/linux"
     assert str(work) == project["workspace"]
-    assert (root / "data/naome-codex/Archives/linux/archive.sqlite").is_file()
-    prompt(env, work, "linux", "test")
-    assert (root / "state/naome-codex/journal.sqlite").is_file()
+    assert (root / "data/naome-codex/Archives/linux/evidence.nao").is_file()
+    turn, _ = start_turn(env, work, "linux", "test")
+    journal = root / "state/naome-codex/journal.sqlite"
+    assert not journal.exists()
+    value(env, "select_lab", meta=turn, lab="default")
+    assert journal.is_file()
 
 
 def interrupted_input(root):
-    # Interrupt the hook at the native handoff while its input file is still open.
+    # Interrupt the local server at the binary handoff while its input file is still open.
     code = """
 import os, sys
 from pathlib import Path
 from unittest.mock import patch
 from bridge import Bridge
 def interrupt(command, **kwargs):
+    if "--capabilities" in command:
+        raise AssertionError("Capabilities should already have been checked.")
     assert Path(command[-1]).parent == Path(os.environ["LOCALAPPDATA"]) / "NAOME Codex/Inputs"
     assert Path(command[-1]).is_file()
     os._exit(81)
+bridge = Bridge()
+bridge.nao = Path(sys.argv[1])
+bridge.capabilities(Path.cwd())
 with patch("subprocess.run", interrupt):
-    Bridge().call(Path.cwd(), "put", input_text="{}")
+    bridge.call(Path.cwd(), "blob", input_bytes=b"test")
 """
     env = dict(os.environ, LOCALAPPDATA=str(root), PYTHONPATH=str(ENTRY.parent), NAOME_CODEX_CONFIG=str(root / "unused.json"),
                NAOME_CODEX_STATE=str(root / "journal.sqlite"))
     inputs = root / "NAOME Codex/Inputs"
     inputs.mkdir(parents=True)
     with (inputs / "active").open("wb") as sibling:
-        assert subprocess.run([sys.executable, "-c", code], cwd=root, env=env, timeout=10).returncode == 81
+        assert subprocess.run([sys.executable, "-c", code, NAO], cwd=root, env=env, timeout=10).returncode == 81
         assert list(inputs.iterdir()) == [Path(sibling.name)]
 
 

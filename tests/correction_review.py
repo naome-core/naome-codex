@@ -1,40 +1,30 @@
 """Review corrections across archive writers, pinned history, and deferred claim batches."""
 
 import json
-import os
 import tempfile
 from pathlib import Path
 
-from integration import NAO, cli, initialize, prompt, value
+from integration import instrument_cli
 from research_graph import link
+from native_lab import Lab, unadmitted_selector
 
 
-class Study:
+class Study(Lab):
     def __init__(self, root):
-        self.lab = root / "lab"
-        workspace = root / "work"
-        workspace.mkdir()
-        initialize(self.lab)
-        self.config = root / "config.json"
-        self.enrollment = {"workspace": str(workspace), "lab": str(self.lab)}
-        self.configure()
-        self.env = {**os.environ, "NAOME_CODEX_CONFIG": str(self.config), "NAOME_CODEX_STATE": str(root / "journal.sqlite")}
-        self.token, _ = prompt(self.env, workspace, "review", "experiment")
+        super().__init__(root, "study", chat="review", turn="experiment")
         self.question = self.note("question", "Which thresholds did instrument A exceed?")
         self.note("method", "Compare the measured positions")
 
-    def configure(self, head=None):
-        if head:
-            self.enrollment["search_head"] = head
-        self.config.write_text(json.dumps({"nao": str(NAO), "projects": {"study": self.enrollment}}))
-
-    def call(self, tool, **kwargs):
-        return value(self.env, tool, binding_token=self.token, **kwargs)
+    def configure(self, head):
+        self.project["search_head"] = head
+        self.save()
 
     def write(self, category, title=None, **kwargs):
+        if "coverage" in kwargs or any("coverage" in e for e in kwargs.get("inputs", [])):
+            kwargs["input_head"] = self.selector_head
         if title:
             kwargs.update(title=title, summary=title)
-        return self.call("capture_research", category=category, sources=kwargs.pop("sources", []), **kwargs)
+        return self.tool("capture_research", category=category, sources=kwargs.pop("sources", []), **kwargs)
 
     def note(self, category, title, **kwargs):
         return self.write(category, title, **kwargs)["local_record"]
@@ -49,19 +39,21 @@ class Study:
                           inputs=[link("reading", reading)], **kwargs)
 
     def inspect(self, record, view="record"):
-        return self.call("inspect_research", record_id=record, view=view)
+        return self.tool("inspect_research", record_id=record, view=view)
 
     def in_question(self, claim):
         return next(row["review"] for row in self.inspect(self.question, "question")["records"]
                     if row["record_id"] == claim)
 
 
-def extent(start, end):
-    return {"profile": "table-rows", "selector": {"ranges": [[start, end]]}}
+def proposed_regions(study):
+    profile, study.selector_head = unadmitted_selector(study.path)
+    return lambda start, end: {"profile": profile, "selector": {"ranges": [[start, end]]}}
 
 
 def external_correction(root):
     study = Study(root)
+    extent = proposed_regions(study)
     source = study.note("observation", "Published log", sources=["Test instrument log"])
     evidence = study.note("observation", "Compared with original trace", sources=["Original trace"])
     reading = study.reading(4, source, extent(0, 5))
@@ -69,37 +61,39 @@ def external_correction(root):
     claim = original["local_record"]
     disjoint = study.claim(3, study.reading(6, source, extent(6, 9)))["local_record"]
     assert original["review"]["basis"] == "journal"
-    before = cli(study.lab, "snapshot", "Before peer correction")
+    before = study.cli("snapshot", "Before peer correction")
     document = root / "peer.json"
     # The other writer uses the Protocol directly. The notice has no question link.
     notice = {"kind": "notice", "scope": "study", "subject": "Transcription error",
               "fields": {"action": "correct-input", "reason": "Readback disagrees", "coverage": extent(1, 2)},
-              "inputs": [link("source-version", source), link("evidence", evidence)]}
+              "inputs": [link("source-version", source), link("evidence", evidence),
+                         link("selector-profile", extent(1, 2)["profile"])]}
     document.write_text(json.dumps(notice))
-    corrected = cli(study.lab, "put", document)
+    corrected = study.cli("put", document)
     document.write_text(json.dumps({**notice, "scope": "other-study", "subject": "Private review"}))
-    private = cli(study.lab, "put", document)
-    head = cli(study.lab, "snapshot", "After peer correction")
+    private = study.cli("put", document)
+    head = study.cli("snapshot", "After peer correction")
     study.configure(head)
-    assert study.inspect(corrected, "live_impact")["affected_claims"] == [claim]
-    assert study.call("inspect_research", record_id=private, view="live_impact", error=True)
-    records = study.call("lookup_research", limit=10)["records"]
+    # Without an admitted selector, both declarations remain open for reassessment.
+    assert set(study.inspect(corrected, "live_impact")["affected_claims"]) == {claim, disjoint}
+    assert study.tool("inspect_research", record_id=private, view="live_impact", error=True)
+    records = study.tool("lookup_research", limit=10)["records"]
     recent = next(row["review"] for row in records if row["record_id"] == claim)
-    for current in (recent, study.inspect(claim)["review"], study.call("assess_research", record_id=claim),
+    for current in (recent, study.inspect(claim)["review"], study.tool("assess_research", record_id=claim),
                     study.in_question(claim)):
         assert current["state"] == "needs_review" and current["head"] == head, current
         assert current["notices"] == [corrected] and private not in json.dumps(current)
         assert not current["limited_coverage"] and "assessment" not in current
-    assert study.inspect(disjoint)["review"]["state"] == "supported_by_reading"
-    assert study.in_question(disjoint)["state"] == "supported_by_reading"
+    assert study.inspect(disjoint)["review"]["state"] == "needs_review"
+    assert study.in_question(disjoint)["state"] == "needs_review"
     assert "correction" in study.claim(2, reading, error=True)
     # An unavailable pin must never silently restore the saved arithmetic standing.
     settings = json.loads(study.config.read_text())
     study.config.write_text(json.dumps({**settings, "nao": str(root / "missing-cli")}))
-    for current in (study.inspect(claim)["review"], study.call("assess_research", record_id=claim)):
+    for current in (study.inspect(claim)["review"], study.tool("assess_research", record_id=claim)):
         assert current["state"] == "incomplete" and current["limited_coverage"] and "assessment" not in current
     study.configure(head)
-    assert cli(study.lab, "replay", original["review"]["assessment"]["receipt"], "--require-match")["matches"]
+    assert study.cli("replay", original["review"]["assessment"]["receipt"], "--require-match")["matches"]
     study.configure(before)
     for current in (study.inspect(claim)["review"], study.in_question(claim)):
         assert current["head"] == before and current["state"] == "supported_by_reading"
@@ -116,7 +110,7 @@ def corrected_justification(root):
         link("source-version", old), link("replacement-reading", new), link("evidence", check)])
     prior, = corrected["affected_claims"]
     assert prior["assessment"]["standing"] == "refuted"
-    before = cli(study.lab, "snapshot", "Before checking calibration instrument")
+    before = study.cli("snapshot", "Before checking calibration instrument")
     study.configure(before)
     assert study.in_question(claim)["state"] == "refuted_by_reading"
     dispute = study.write("correction", "Calibration report B concerns a different instrument",
@@ -125,15 +119,15 @@ def corrected_justification(root):
     assert study.inspect(disputed, "live_impact")["affected_claims"] == [claim]
     updated, = dispute["affected_claims"]
     assert updated["record_id"] == claim
-    for current in (updated, study.inspect(claim)["review"], study.call("assess_research", record_id=claim)):
+    for current in (updated, study.inspect(claim)["review"], study.tool("assess_research", record_id=claim)):
         assert current["state"] == "needs_review" and current["notices"] == [corrected["local_record"], disputed], current
         assert "assessment" not in current
     assert disputed not in json.dumps(study.in_question(claim))
-    head = cli(study.lab, "snapshot", "After checking calibration instrument")
+    head = study.cli("snapshot", "After checking calibration instrument")
     study.configure(head)
     pinned = study.in_question(claim)
     assert pinned["state"] == "needs_review" and disputed in pinned["notices"]
-    assert cli(study.lab, "replay", prior["assessment"]["receipt"], "--require-match")["matches"]
+    assert study.cli("replay", prior["assessment"]["receipt"], "--require-match")["matches"]
 
 
 def external_intermediate(root):
@@ -142,8 +136,8 @@ def external_intermediate(root):
     native = root / "reduction.json"
     native.write_text(json.dumps({"kind": "derivation", "scope": "study", "subject": "Peer reduction",
                                   "fields": {}, "inputs": [link("evidence", source)]}))
-    derivation = cli(study.lab, "put", native)
-    study.configure(cli(study.lab, "snapshot", "Admit peer reduction"))
+    derivation = study.cli("put", native)
+    study.configure(study.cli("snapshot", "Admit peer reduction"))
     claim = study.claim(2, study.reading(3, derivation))["local_record"]
     result = study.write("correction", "Sensor log belongs to a different instrument",
                          inputs=[link("target", source)], sources=["Serial number check"])
@@ -155,6 +149,7 @@ def external_intermediate(root):
 
 def evaluated_findings(root):
     study = Study(root)
+    extent = proposed_regions(study)
     question_id = study.note("question", "Does the local register record the archive opening?")
     question = link("question", question_id)
     old = study.note("observation", "Original transcription", sources=["Local register, opening notices"])
@@ -176,19 +171,33 @@ def evaluated_findings(root):
     downstream = result("Synthesis using the first finding", link("evidence", affected))
     successor = result("Finding reassessed using the revised reading", link("evidence", new), previous=affected)
     def rows():
-        graph = study.call("inspect_research", record_id=question_id, view="question", include_workflow=True)
+        graph = study.tool("inspect_research", record_id=question_id, view="question", include_workflow=True)
         return {row["record_id"]: row for row in graph["records"]}
 
-    before = cli(study.lab, "snapshot", "Before correcting the transcription")
+    before = study.cli("snapshot", "Before correcting the transcription")
     corrected = study.note("correction", "The first two rows were miscopied", coverage=extent(0, 2),
                            inputs=[link("source-version", old), link("evidence", proof)])
     assert rows()[affected]["evaluation"] == evaluation
     study.configure(before)
     assert rows()[affected]["revised_by"] == [successor]
-    study.configure(cli(study.lab, "snapshot", "After correcting the transcription"))
+    study.configure(study.cli("snapshot", "After correcting the transcription"))
     impact = study.inspect(corrected, "impact")
-    assert affected in impact["by_kind"]["derivation"]
-    assert disjoint in impact["outside_scope"]["derivation"]
+    assert {affected, disjoint} <= set(impact["needs_reassessment"]["derivation"])
+    assert not impact["outside_scope"]
+    assert impact["advisory"] and not impact["policy_applied"]
+    assert impact["budget"] == 512 and impact["bytes_read"] > 0
+    limited = study.tool("inspect_research", view="impact", record_id=corrected, byte_limit=0)
+    assert limited["byte_limit_reached"] and limited["limited_coverage"]
+    assert limited["bytes_read"] == 0 and limited["cli"][0]["next_action"] == "increase_byte_budget"
+    study.options["archive_access"] = False
+    study.save()
+    scoped = study.tool("inspect_research", view="impact", record_id=corrected, budget=1)
+    assert scoped["limited_coverage"] and scoped["cli"][0]["next_action"] == "increase_budget"
+    assert scoped["bytes_read"] is None and not {"frontier", "unscanned"} & scoped.keys()
+    for extra in ({"budget": 513}, {"head": scoped["head"]}, {"policy": scoped["head"]}):
+        assert study.tool("inspect_research", view="impact", record_id=corrected, error=True, **extra)
+    study.options["archive_access"] = True
+    study.save()
     by_id = rows()
     for identifier in (affected, disjoint, unknown, downstream, successor):
         assert by_id[identifier]["evaluation"] == evaluation
@@ -204,18 +213,25 @@ def deferred_claims(root):
     def correct():
         return study.write("correction", "Replace original reading", inputs=[
             link("source-version", old), link("evidence", check), link("replacement-reading", new)])
+    # The batch shares the two rule inputs, never a judgment or its replay.
+    trace = root / "commands.txt"
+    study.save(instrument_cli(root / "count.py",
+        f"with open({str(trace)!r}, 'a') as log: print(sys.argv[4], file=log)\n"))
     receipt = correct()
+    study.save()
+    commands = trace.read_text().splitlines()
+    assert commands.count("blob") == 2 and commands.count("assess") == commands.count("replay") == 16
     notice = receipt["local_record"]
     assert len(receipt["affected_claims"]) == 16 and receipt["queued_claims"] == 1
     assert set(study.inspect(notice, "live_impact")["affected_claims"]) == set(claims)
-    assert study.call("research_status")["chat_pending_reviews"] == 1
-    assert study.call("retry_research_delivery")["chat_pending_reviews"] == 0
+    assert study.tool("research_status")["chat_pending_reviews"] == 1
+    assert study.tool("retry_research_delivery")["chat_pending_reviews"] == 0
     for threshold, claim in enumerate(claims, 1):
         current = study.inspect(claim)["review"]
         assert current["notices"] == [notice] and current["reading"] == new
         assert current["assessment"]["standing"] == ("supported" if 5 > threshold else "refuted")
-        assert cli(study.lab, "replay", current["assessment"]["receipt"], "--require-match")["matches"]
-    assert correct()["queued_claims"] == 0 and study.call("research_status")["chat_pending_reviews"] == 0
+        assert study.cli("replay", current["assessment"]["receipt"], "--require-match")["matches"]
+    assert correct()["queued_claims"] == 0 and study.tool("research_status")["chat_pending_reviews"] == 0
 
 
 if __name__ == "__main__":
