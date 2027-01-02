@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -132,9 +133,18 @@ def save_config(bridge, **changes):
             output.write("\n")
             output.flush()
             os.fsync(output.fileno())
-        current = path.read_bytes() if path.is_file() else None
-        if bridge.config_bytes != current:
-            raise DeliveryError("The Naome configuration changed during setup. Retry the project creation.")
-        os.replace(temporary, path)
+        # A Windows reader can briefly block replacement of the configuration.
+        for delay in (0.025, 0.05, 0.1, None):
+            current = path.read_bytes() if path.is_file() else None
+            if bridge.config_bytes != current:
+                raise DeliveryError("The Naome configuration changed during setup. Retry the project creation.")
+            try:
+                os.replace(temporary, path)
+            except PermissionError as error:
+                if delay is None or getattr(error, "winerror", None) not in (5, 32):
+                    raise
+                time.sleep(delay)
+            else:
+                break
     finally:
         temporary.unlink(missing_ok=True)

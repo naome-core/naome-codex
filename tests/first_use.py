@@ -5,13 +5,14 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from threading import Barrier
 
-from integration import NAO, PROTOCOL_VERSION, cli, environment, instrument_cli, metadata, value
+from integration import ENTRY, NAO, PROTOCOL_VERSION, cli, environment, instrument_cli, metadata, value
 
 
 class Profile:
@@ -157,6 +158,72 @@ def parallel(p):
     assert len(p.settings()["projects"]) == 2 and len(list(p.home.rglob("evidence.nao"))) == 2
     with closing(sqlite3.connect(p.journal)) as db:
         assert db.execute("SELECT COUNT(*) FROM turn_route").fetchone()[0] == 6
+
+
+def replacement_contention(p):
+    # Hold the target across os.replace on Windows. Model that one OS error on POSIX.
+    launcher = """
+import errno, json, os, runpy, sys
+from pathlib import Path
+config = Path(os.environ["NAOME_CODEX_CONFIG"])
+scenario = os.environ["NAOME_TEST_CONTENTION"]
+replace = os.replace
+attempts = 0
+
+def contend(source, target):
+    global attempts
+    if target != config:
+        return replace(source, target)
+    attempts += 1
+    if attempts > 1 and scenario != "always":
+        return replace(source, target)
+    if os.name == "nt":
+        with config.open("rb"):
+            try:
+                replace(source, target)
+            except PermissionError as error:
+                assert error.winerror in (5, 32)
+                blocked = error
+            else:
+                raise AssertionError("Replacing the open configuration unexpectedly succeeded.")
+    else:
+        blocked = PermissionError(errno.EACCES, "Synthetic Windows replace contention")
+        blocked.winerror = 32
+    if scenario == "changed":
+        amended = json.loads(config.read_bytes())
+        config.write_text(json.dumps({**amended, "recording_paused": True}), encoding="utf-8")
+    raise blocked
+
+os.replace = contend
+entry = sys.argv[1]
+sys.path.insert(0, str(Path(entry).parent))
+sys.argv = [entry, "mcp"]
+runpy.run_path(entry, run_name="__main__")
+"""
+    for scenario in ("transient", "always", "changed"):
+        profile = Profile(p.home.parent / scenario)
+        profile.approve()
+        original = profile.config.read_bytes()
+        request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": "retry_research_delivery", "_meta": metadata(profile.work, "enroll")}}
+        completed = subprocess.check_output(
+            [sys.executable, "-B", "-c", launcher, str(ENTRY)],
+            env={**profile.env, "NAOME_TEST_CONTENTION": scenario},
+            input=(json.dumps(request) + "\n").encode(), timeout=20)
+        reply = json.loads(completed)["result"]
+        if scenario != "transient":
+            assert reply["isError"] and not profile.journal.exists(), reply
+            assert not list(profile.home.rglob("evidence.nao"))
+            if scenario == "always":
+                assert profile.config.read_bytes() == original
+            else:
+                assert profile.settings() == {**json.loads(original), "recording_paused": True}
+                assert "configuration changed" in reply["content"][0]["text"]
+            continue
+        assert not reply["isError"], reply
+        assert profile.status("enroll")["recording"] == "ready"
+        assert len(profile.settings()["projects"]) == len(list(profile.home.rglob("evidence.nao"))) == 1
+        assert not profile.settings()["approved_workspaces"]
 
 
 def routing(p):
@@ -503,7 +570,7 @@ def distinct_studies(p):
 
 def main():
     with tempfile.TemporaryDirectory(prefix="naome-auto-") as tmp:
-        for case in (first_use, parallel, routing, recovery, queued_records, boundaries, existing_profile,
+        for case in (first_use, parallel, replacement_contention, routing, recovery, queued_records, boundaries, existing_profile,
                      legacy_managed, interrupted_readiness, interrupted_setup, incompatible_runtime,
                      interrupted_reservation, distinct_studies, method_identity):
             case(Profile(Path(tmp).resolve() / case.__name__))
