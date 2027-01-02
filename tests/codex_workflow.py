@@ -23,6 +23,24 @@ def tool_reply(body, index):
     return json.loads(text) if text.startswith("{") else {"error": text}
 
 
+def lookup_diagnostic(reply, request):
+    """Keep portable-install failures actionable without exposing tool output or thread data."""
+    messages = {
+        "Codex did not supply a unique workspace and active turn. Continue without recording.": "turn_unbound",
+        "The local NAOME research bridge could not process the request.": "bridge_error",
+        "This is no longer the active Codex turn.": "stale_turn",
+        "The workspace changed during this Codex turn.": "workspace_changed",
+        "This turn's workspace lab is no longer configured.": "lab_unavailable",
+    }
+    known_codes = {"archive_read_failed", "unavailable_input", "unsupported_archive_schema"}
+    error, code = reply.get("error"), reply.get("code")
+    category = messages.get(error, "other_error") if isinstance(error, str) else "unclassified_response"
+    if isinstance(code, str) and code in known_codes:
+        category = code
+    meta = json.loads(request.get("client_metadata", {}).get("x-codex-turn-metadata", "{}"))
+    return {"category": category, "workspace_metadata_present": bool(meta.get("workspaces"))}
+
+
 class Responses(BaseHTTPRequestHandler):
     """Emit deterministic calls. This checks transport and guidance, never model choice."""
 
@@ -237,6 +255,8 @@ def exercise(root, codex, server, *, portable=False, package=None, wait_for_tool
     assert result["scope"] == destination and result["fields"]["evaluation"]["outcome"] == "refuted"
     assert [edge["target"] for edge in result["inputs"] if edge["role"] == "references"] == [rid]
     later, = task(destination if package else "notes", [("lookup_research", {"topic": "Viewer startup"})])
+    assert isinstance(later.get("hits"), list), ("Expected a lookup result after transfer",
+                                                 lookup_diagnostic(later, server.requests[0]))
     hit, = (item for item in later["hits"] if item["record_id"] == transferred["local_record"])
     assert later["project"] == (destination if package else "notes")
     assert hit["summary"] == followup["summary"] and hit["next_check"]

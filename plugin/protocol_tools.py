@@ -8,6 +8,7 @@ import wire_json
 from acquisition import ARTIFACT_FILE, MAX_ARTIFACT_BYTES, MAX_SOURCE_BYTES, read_artifact_file
 from artifact_view import artifact_view
 from evidence import ID
+from execution_attribution import ATTRIBUTION, attribution_request, review_attribution
 from protocol_capture import archive_access, check_configuration, enqueue_native, require_protocol
 from protocol_cli import DeliveryError, ProtocolError, inventory_page, label, limited_page, search_page, valid_id
 from study import check_route
@@ -54,7 +55,7 @@ ASSESS_FIELDS = {
                  "description": "Independent AssessmentQuery objects at one full head. Inspect each frame in order."},
     **QUERY, "record_id": IDENTIFIER, "arguments": IDENTIFIERS, "budget": NUMBER, "byte_limit": NUMBER,
     "at": NUMBER, "unit": IDENTIFIER, "plan": IDENTIFIER, "signature": IDENTIFIER, "explain_warrants": FLAG,
-    "role": NAME, "scope": NAME, "public_key": PUBLIC_KEY,
+    "role": NAME, "scope": NAME, "public_key": PUBLIC_KEY, "attribution": ATTRIBUTION,
 }
 INSPECT_VIEWS = ("capabilities", "commands", "specification", "archive", "history", "explain", "artifact", "study", "revisit",
                  "inventory", "refs", "tips", "custody_head", "custody_receipt", "custody_inventory", "custody_verify")
@@ -328,8 +329,17 @@ class Protocol:
             return self.call("science", "compute", identifier(args["head"]), identifier(args["policy"]),
                              identifier(args["record_id"]), *options(args, ("budget",), ("unit",)))
         if operation == "verify_execution":
-            validate(args, ("head", "policy", "plan", "signature"))
-            return self.call("verify-execution", *(identifier(args[k]) for k in ("head", "policy", "plan", "signature")))
+            validate(args, ("head", "policy", "plan", "signature"), ("attribution",))
+            head = identifier(args["head"])
+            request = None
+            if "attribution" in args:
+                request = attribution_request(args["attribution"])
+                if self.lab["search_head"] not in (None, head):
+                    raise ValueError("Select the approved snapshot for the attribution check.")
+            proof = self.call("verify-execution", head, *(identifier(args[k]) for k in ("policy", "plan", "signature")))
+            if request is not None:
+                proof = {**proof, "attribution": review_attribution(self, head, proof, request)}
+            return proof
         if operation == "verify_disclosure":
             validate(args, ("head", "policy", "record_id", "signature"), ("budget",))
             return self.call("science", "verify-disclosure",

@@ -62,10 +62,14 @@ def verify_execution(root):
     question = lab.put("question", {"title": "How many observations are above six?"})
     samples = [9, 0, 9, 0, 8, 7]
     data = lab.blob(json.dumps(samples))
+    program = lab.blob("count above threshold")
+    tool = lab.put("profile", {"version": "2"}, [link("artifact", program)])
+    prior_tool = lab.put("profile", {"version": "1"}, [link("artifact", lab.blob("count above seven"))])
+    environment = lab.blob(json.dumps({"instrument": {"record": tool}, "lab": "synthetic"}))
     plan = lab.put("plan", {"parameters": {"threshold": 6}, "worker": operator,
                             "valid": [10, 20], "limits": {"cycles": 5}}, [
-        link("question", question), link("program", lab.blob("count above threshold")),
-        link("environment", lab.blob("synthetic laboratory")), link("input", data, "samples")])
+        link("question", question), link("program", program),
+        link("environment", environment), link("input", data, "samples")])
     signature = lab.sign(lab.snapshot(), plan, "author")
     policy = lab.policy(procedures=[plan], procedure_keys=[author], readback_keys=[operator],
                         require_execution=True, require_source_bytes=True)
@@ -78,11 +82,39 @@ def verify_execution(root):
         return lab.sign(lab.seal(), observation, "operator")
 
     valid, excess = report(4), report(6)
+    before_claims = lab.seal()
+    proof = lab.assess("verify_execution", head=before_claims, policy=policy, plan=plan, signature=valid)
+    observed_output = proof["output"]
+
+    def claim(tool_id, output):
+        return lab.put("claim", {"summary": "Recorded fixture output"}, [
+            link("references", tool_id, "tool-use"), link("evidence", valid, "execution"),
+            link("references", output, "result")])
+
+    correct = claim(tool, observed_output)
+    outdated = claim(prior_tool, observed_output)
+    misreported = claim(tool, data)
     head = lab.seal()
     proof = lab.assess("verify_execution", head=head, policy=policy, plan=plan, signature=valid)
     assert proof == lab.report("verify-execution", head, policy, plan, valid)
     assert proof["parameters"] == {"threshold": 6}
     assert lab.assess("verify_execution", head=head, policy=policy, plan=plan, signature=excess, error=True)
+
+    def attribution(record):
+        result = lab.assess("verify_execution", head=head, policy=policy, plan=plan, signature=valid,
+                            attribution={"claim": record, "tool_link": {"role": "references", "qualifier": "tool-use"},
+                                         "artifact_link": {"role": "artifact"},
+                                         "signature_link": {"role": "evidence", "qualifier": "execution"},
+                                         "output_link": {"role": "references", "qualifier": "result"},
+                                         "environment_tool": ["instrument", "record"]})
+        checked = result.pop("attribution")
+        assert {k: v for k, v in result.items() if k != "cli"} == {k: v for k, v in proof.items() if k != "cli"}
+        return checked
+
+    assert attribution(correct) == {"state": "identity_match", "tool": tool, "signed_output_linked": True,
+                                    "scientific_scope": "not_checked"}
+    assert attribution(outdated) == {"state": "unverified", "reason": "claim_tool_link"}
+    assert attribution(misreported) == {"state": "unverified", "reason": "claim_output_link"}
 
 
 def formal_goal(root):
