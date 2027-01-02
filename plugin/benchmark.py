@@ -1,13 +1,19 @@
-"""Acquire configured numeric comparisons from a tool's exact JSON report."""
+"""Acquire configured numeric comparisons from a selected, digest-checked JSON report."""
 
-import json
 import math
 import re
 from pathlib import Path
 
-from acquisition import MAX_ARTIFACT_BYTES, read_workspace_file, unique_fields
+import wire_json
+from acquisition import MAX_ARTIFACT_BYTES, parse_research_json, read_workspace_file
 
-REPORT_MARKER = re.compile(r"^NAOME_BENCHMARK ([A-Za-z0-9_-]{1,48}) ([0-9a-f]{64})[ \t]*$", re.MULTILINE)
+BENCHMARK_REPORT = {
+    "type": "object",
+    "properties": {"profile": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,48}$"},
+                   "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+    "required": ["profile", "sha256"], "additionalProperties": False,
+    "description": "On an observation, select a configured report and its observed file digest.",
+}
 
 
 def bounded_text(value, length):
@@ -23,7 +29,7 @@ def at_path(value, path):
 
 
 def number(value):
-    if type(value) not in (int, float) or not -1e15 <= value <= 1e15:
+    if type(value) not in (int, float, wire_json.DecimalToken) or not -1e15 <= value <= 1e15:
         raise ValueError("A benchmark metric must be a finite number in the supported range.")
     return value
 
@@ -84,36 +90,23 @@ def comparison_view(value):
     return {"conditions": conditions, "metrics": rows, "limits": limits}
 
 
-def benchmark_report(bridge, binding, tool_name, call_id, response):
+def benchmark_report(bridge, binding, selection):
+    schema = BENCHMARK_REPORT["properties"]
+    if (not isinstance(selection, dict) or selection.keys() != schema.keys()
+            or any(not isinstance(selection[k], str) or not re.fullmatch(v["pattern"], selection[k])
+                   for k, v in schema.items())):
+        raise ValueError("Select a benchmark profile and a lowercase SHA-256 digest.")
     profiles = bridge.projects[binding["project"]].get("benchmark_reports")
-    if not isinstance(profiles, dict):
-        return None
-    output = response.get("output") if isinstance(response, dict) else response
-    if not isinstance(output, str):
-        return None
-    markers = set(REPORT_MARKER.findall(output))
-    if len(markers) != 1:
-        return None
-    name, expected = next(iter(markers))
-    profile = profiles.get(name)
+    profile = profiles.get(selection["profile"]) if isinstance(profiles, dict) else None
     if not isinstance(profile, dict):
-        return None
-    with bridge.open() as db:
-        start = db.execute("SELECT 1 FROM tool_start WHERE session=? AND turn=? AND call_id=? AND tool=? "
-                           "AND question IS NOT NULL", (binding["session"], binding["turn"], call_id, tool_name)).fetchone()
-    if start is None:
-        return None
-    try:
-        path = profile.get("file")
-        if not isinstance(path, str) or Path(path).suffix.lower() != ".json":
-            raise ValueError("Configure a workspace-relative JSON benchmark report.")
-        payload, artifact = read_workspace_file(bridge, binding, path, MAX_ARTIFACT_BYTES)
-        if artifact["sha256"] != expected:
-            return None
-        report = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_fields)
-        comparison = benchmark_values(report, profile)
-    except (OSError, ValueError, RecursionError):
-        return None
+        raise ValueError("Choose a benchmark profile configured for this project.")
+    path = profile.get("file")
+    if not isinstance(path, str) or Path(path).suffix.lower() != ".json":
+        raise ValueError("Configure a workspace-relative JSON benchmark report.")
+    payload, artifact = read_workspace_file(bridge, binding, path, MAX_ARTIFACT_BYTES)
+    if artifact["sha256"] != selection["sha256"]:
+        raise ValueError("The benchmark file differs from the selected report.")
+    comparison = benchmark_values(parse_research_json(payload), profile)
     lines = []
     for metric in comparison["metrics"]:
         values = ", ".join(f"{condition} {value:.8g}" for condition, value in

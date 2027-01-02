@@ -1,0 +1,54 @@
+{
+  "category": "study",
+  "study": {
+    "subject": "How many marks does a tally represent?",
+    "responsible": "Local transcription study",
+    "files": {"source": "tally.txt"},
+    "definitions": {
+      "dimension": {"title": "Count dimension", "definition": {"type": "base_dimension"}},
+      "count": {"title": "Tally count", "definition": {"type": "quantity"}, "inputs": [["dimension", "dimension"]]},
+      "unit": {"title": "Marks", "definition": {"type": "unit", "symbol": "marks", "factor": [1, 1]}, "inputs": [["quantity", "count"]]},
+      "literal": {
+        "title": "Read marks individually",
+        "definition": {"type": "method", "parameters": ["marks"], "steps": [{"op": "input", "name": "marks"}]},
+        "inputs": [["parameter", "count", "marks"], ["result-type", "count"]]
+      },
+      "paired": {
+        "title": "Read each mark as a pair",
+        "definition": {"type": "method", "parameters": ["marks"], "steps": [
+          {"op": "input", "name": "marks"}, {"op": "add", "left": 0, "right": 0}
+        ]},
+        "inputs": [["parameter", "count", "marks"], ["result-type", "count"]]
+      },
+      "checker": {
+        "title": "Transcribed tally",
+        "version": "1",
+        "definition": {"type": "checker", "method": "transcribe", "predicate": "tally", "witnesses": {"marks": null}},
+        "inputs": [["method", "literal"]]
+      }
+    },
+    "records": {
+      "question": {"kind": "question", "fields": {"title": "Does the notation count pairs?"}},
+      "claim": {"kind": "claim", "fields": {"predicate": "tally"}, "inputs": [["question", "question"], ["checker", "checker"]]},
+      "reading": {"kind": "occurrence", "fields": {"value": [3, 1]}, "inputs": [["unit", "unit"], ["source-input", "source"]]},
+      "argument": {
+        "kind": "argument", "fields": {"method": "transcribe", "result": 3, "origin": "synthetic"},
+        "inputs": [["claim", "claim"], ["checker", "checker"], ["witness", "reading", "marks"]]
+      },
+      "single": {
+        "kind": "derivation", "fields": {"facts": {"marks": ["value", "transcription"]}},
+        "inputs": [["method", "literal"], ["argument", "argument", "transcription"]]
+      },
+      "double": {
+        "kind": "derivation", "fields": {"facts": {"marks": ["value", "transcription"]}},
+        "inputs": [["method", "paired"], ["argument", "argument", "transcription"]]
+      }
+    },
+    "policy": {
+      "receiver": "Local reader",
+      "definitions": ["dimension", "count", "unit", "literal", "paired", "checker"],
+      "permissions": {"checkers": ["checker"], "judgment": "single", "interpretations": [["pairs", "double"]]}
+    },
+    "assess": [{"target": "claim", "arguments": ["argument"], "budget": 4096}]
+  }
+}

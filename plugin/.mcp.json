@@ -8,7 +8,12 @@
         "entry.py",
         "mcp"
       ],
-      "cwd": "."
+      "cwd": ".",
+      "env_vars": [
+        "CODEX_HOME",
+        "NAOME_CODEX_CONFIG",
+        "NAOME_CODEX_STATE"
+      ]
     }
   }
 }

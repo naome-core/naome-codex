@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
-const html = readFileSync(new URL('../plugin/assets/research-card.html', import.meta.url), 'utf8');
+const python = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+const html = execFileSync(python, ['-B', '-X', 'utf8', '-c', 'from card_resource import card_html; print(card_html())'],
+  {cwd: new URL('../plugin/', import.meta.url), encoding: 'utf8'});
+const {protocol_version: version} = JSON.parse(readFileSync(new URL('../plugin/protocol-release.json', import.meta.url), 'utf8'));
+const manifest = JSON.parse(readFileSync(new URL('../plugin/plugin.json', import.meta.url), 'utf8'));
 const script = html.match(/<script>([\s\S]+?)<\/script>/)[1];
 const id = digit => '1:0:' + digit.repeat(64);
 const root = id('1');
@@ -43,6 +48,7 @@ function widget(locale = 'en-GB') {
   const deliver = (data, source = parent) => events.get('message')({source, data: {jsonrpc: '2.0', ...data}});
   const receive = (params, source) => deliver({method: 'ui/notifications/tool-result', params}, source);
   assert.equal(messages[0].method, 'ui/initialize');
+  assert.equal(messages[0].params.appInfo.version, manifest.version);
   assert.deepEqual([...messages[0].params.appCapabilities.availableDisplayModes], ['inline']);
   deliver({id: 1, result: {hostContext: {locale, theme: 'dark', styles: {variables: {'--color-text-primary': '#eeeeee'}}}}});
   assert.equal(messages[1].method, 'ui/notifications/initialized');
@@ -54,21 +60,154 @@ function widget(locale = 'en-GB') {
   return {results, records, notice, messages, deliver, receive, resize, text};
 }
 
+function resultCard(category, detail, title = 'Aufzeichnung nach dem Neustart') {
+  return {structuredContent: {record_id: root, category, title},
+    _meta: {'naome/research-block': {record_id: root, ...detail}}};
+}
+
+const outcomes = widget('de-DE');
+const finding = {
+  summary: 'Die Aufzeichnung wurde geprüft.',
+  basis: 'Alle 15 Werkzeuge waren aktiv. Keine Hooks wurden registriert.',
+  limits: 'Ein einzelnes Gerät.', next_check: 'Auf einem zweiten Gerät prüfen.',
+};
+for (const [outcome, label] of Object.entries({
+  supported: 'Bestätigt', refuted: 'Widerlegt', inconclusive: 'Noch offen', descriptive: 'Neue Erkenntnis',
+})) {
+  outcomes.receive(resultCard('result', {...finding, outcome, change: 'Erstmals auch nach einem Neustart getestet.'}));
+  const text = outcomes.records.textContent;
+  assert.ok(text.startsWith(label), text);
+  for (const part of Object.values(finding)) assert.ok(text.includes(part), part);
+  assert.ok(text.includes('Erstmals auch nach einem Neustart getestet.'));
+  assert.ok(text.indexOf(finding.summary) < text.indexOf(finding.basis));
+  assert.ok(text.indexOf(finding.basis) < text.indexOf(finding.limits));
+}
+outcomes.receive(resultCard('observation', {summary: 'Der Sensor meldet 4 mm.'}, 'Verschiebung'));
+assert.match(outcomes.records.textContent, /^Beobachtung/);
+assert.doesNotMatch(outcomes.records.textContent, /Bestätigt|Erkenntnis|Widerlegt/);
+outcomes.receive(resultCard('result', {...finding, outcome: 'supported', review: {state: 'needs_review'}}));
+assert.doesNotMatch(outcomes.records.textContent, /Bestätigt/);
+assert.match(outcomes.records.textContent, /prüfen|Prüfung/);
+
+const reading = {
+  previous: {positions: ['0', '4'], unit: 'mm'}, current: {positions: ['0', '2'], unit: 'mm'},
+  threshold: '3', reasons: ['Bei der Kalibrierung gab es einen Fehler.'],
+};
+function elements(node, tag) {
+  return [node, ...node.children.flatMap(child => elements(child, tag))].filter(child => child.tagName === tag);
+}
+const checked = {summary: 'The final reading minus the initial reading exceeds 3 mm.',
+  review: {state: 'refuted_by_reading', notices: [related]}, reading_check: reading};
+outcomes.receive(resultCard('claim', checked, 'Instrument A'));
+assert.match(outcomes.records.textContent, /^Korrigiert.*nicht überschritten/);
+assert.match(elements(outcomes.records, 'del')[0].textContent, /4 mm/);
+assert.ok(elements(outcomes.records, 'strong').some(node => node.textContent.includes('2 mm')));
+assert.ok(outcomes.records.textContent.includes('3 mm'));
+assert.ok(outcomes.records.textContent.includes(reading.reasons[0]));
+assert.doesNotMatch(outcomes.records.textContent, /exceeds|1:0:|refuted_by_reading/);
+outcomes.receive(resultCard('claim', {...checked, review: {state: 'needs_review'},
+  reading_check: {threshold: '3', unit: 'mm', objections: ['Der Prüfbericht betrifft ein anderes Gerät.']}}, 'Instrument A'));
+assert.match(outcomes.records.textContent, /^Offener Widerspruch/);
+assert.match(outcomes.records.textContent, /3 mm/);
+assert.match(outcomes.records.textContent, /anderes Gerät/);
+assert.doesNotMatch(outcomes.records.textContent, /Bestätigt|Korrigiert|Widerlegt|exceeds/);
+assert.equal(elements(outcomes.records, 'del').length, 0);
+
+// Changing only the rationale, a status or a reading must alter the visible answer.
+const visible = (category, detail) => {
+  outcomes.receive(resultCard(category, detail));
+  return outcomes.records.textContent;
+};
+const same = {...finding, outcome: 'supported'};
+for (const [outcome, reason] of [['refuted', 'Die Messung widerspricht'], ['inconclusive', 'ließ sich'],
+                                 ['supported', 'Die Messung bestätigt']]) {
+  const flagged = visible('result', {...same, review: {state: 'needs_review', failed_checks: [{outcome}]}});
+  assert.ok(flagged.includes(reason));
+  assert.doesNotMatch(flagged, /Bestätigt|Widerlegt/);
+}
+assert.match(visible('result', {...same, review: {state: 'incomplete', check_pending: true}}), /noch geprüft/);
+assert.match(visible('result', {...same, review: {state: 'needs_review', conflicting_assessment: 'hidden'}}),
+             /Die zitierte Prüfung belegt das Autorenurteil nicht/);
+assert.notEqual(visible('result', same), visible('result', {...same, basis: 'Nur zwölf Werkzeuge waren aktiv.'}));
+assert.notEqual(visible('result', same), visible('result', {...same, outcome: 'refuted'}));
+assert.match(visible('result', {...same, superseded: true}), /^Frühere Fassung.*neuere Fassung/);
+assert.match(visible('result', {...same, previous_summary: 'Der erste Lauf scheiterte.'}),
+  /Frühere Schlussfolgerung Der erste Lauf scheiterte/);
+assert.match(visible('result', {...finding, outcome: 'descriptive'}), /^Erkenntnis ·/);
+assert.match(visible('result', {summary: 'Vier Werte.', outcome: 'unexpected'}), /^Ergebnis ·/);
+assert.match(visible('result', {...same, failed: true}), /^Fehlversuch/);
+const partial = visible('result', {...same, review: {state: 'incomplete', limited_coverage: true}});
+assert.match(partial, /^Prüfung offen.*Belege/);
+assert.doesNotMatch(partial, /Bestätigt|Korrektur/);
+assert.match(visible('correction', {summary: 'Die Uhr ging nach.', affected_summary: 'Der Lauf dauerte eine Minute.'}),
+  /^Korrekturhinweis.*Betroffene Aussage Der Lauf dauerte eine Minute/);
+assert.equal(elements(outcomes.records, 'del').length, 0);
+const conflict = visible('claim', {...checked, review: {state: 'needs_review'}, reading_check: {
+  conflict: true, threshold: '3', unit: 'mm', alternatives: [reading.previous, reading.current]}});
+assert.match(conflict, /Strittige Messwerte 4 mm · 2 mm/);
+assert.doesNotMatch(conflict, /Korrigierter Wert|exceeds/);
+assert.match(visible('claim', {...checked, reading_check: {...reading, conflict: true}}), /^Offener Widerspruch/);
+assert.equal(elements(outcomes.records, 'del').length, 0);
+const equal = visible('claim', {...checked, reading_check: {...reading, current: {positions: ['100', '103'], unit: 'mm'}}});
+assert.match(equal, /3 mm nicht überschritten/);
+assert.match(equal, /Positionen bei 100 mm und 103 mm/);
+assert.doesNotMatch(equal, /unter dem Grenzwert/);
+assert.match(visible('claim', {...checked, review: {state: 'supported_by_reading'},
+  reading_check: {...reading, current: {positions: ['0', '6'], unit: 'mm'}}}), /^Korrigiert.*3 mm überschritten.*weiterhin/);
+const largeCount = {quantity: 'Zähler', value: '9007199254740993', unit: 'Takte'};
+visible('claim', {...checked, reading_check: {previous: largeCount, current: {...largeCount, value: '9007199254740992'}}});
+assert.equal(elements(outcomes.records, 'del')[0].textContent, '9007199254740993 Takte');
+assert.equal(elements(outcomes.records, 'strong')[0].textContent, '9007199254740992 Takte');
+const clean = visible('result', {...same, basis: 'Zwei Messungen ' + head + ' in /tmp/private.csv',
+  change: 'Erneut geprüft ' + root, next_check: 'Wiederholen needs_review.'});
+assert.match(clean, /Zwei Messungen/);
+assert.doesNotMatch(clean, /1:[012]:|private|needs_review/);
+outcomes.deliver({method: 'ui/notifications/host-context-changed', params: {locale: 'en-US'}});
+assert.match(outcomes.records.textContent, /^Confirmed ·/);
+assert.match(outcomes.records.textContent, /Basis for the assessment/);
+assert.match(visible('result', {...same, outcome: 'refuted'}), /^Refuted ·/);
+assert.match(visible('claim', checked), /^Corrected · The 3 mm limit was not exceeded/);
+assert.match(visible('claim', {assessment: {reported_standing: 'conflict'}}), /^Open conflict ·/);
+assert.match(visible('result', {...same, outcome: 'inconclusive'}), /^Still open ·/);
+assert.match(visible('observation', {summary: 'The dial read 4 mm.'}), /^Observation ·/);
+assert.match(visible('result', {...same, outcome: 'descriptive', change: 'The first post-restart check.'}), /^New finding ·/);
+
 const view = widget();
 const recording = widget();
+for (const locale of ['en-GB', 'de-DE']) {
+  const card = widget(locale);
+  for (const state of ['protocol_mismatch', 'archive_unsupported']) {
+    card.receive({structuredContent: {view: 'recording', project: null, lab: null, recording: state}});
+    assert.ok(card.records.textContent.includes(`Protocol ${version}.`), card.records.textContent);
+    if (state === 'protocol_mismatch') assert.match(card.records.textContent, /queue|Warteschlange/);
+  }
+}
+for (const [state, message] of [
+  ['setup_approved', 'This workspace is approved. Local storage is prepared when you request recording or delivery.'],
+  ['paused', 'Research recording and delivery are paused in local settings.'],
+  ['read_only', 'This task is read-only. Research recording is paused.'],
+]) {
+  recording.receive({structuredContent: {view: 'recording', project: null, lab: null, recording: state}});
+  assert.deepEqual(recording.text(), [[['h2', 'Research recording'], ['p', message]]]);
+}
 recording.receive({structuredContent: {
   view: 'recording', project: 'field-study', lab: 'trial', recording: 'ready',
-  hooks: {postToolUse: {enabled: true, trust: 'trusted'}},
 }});
 assert.deepEqual(recording.text(), [[
-  ['h2', 'Research recording'], ['p', 'Project field-study · Lab trial'], ['p', 'Recording is ready for this turn.'],
+  ['h2', 'Research recording'], ['p', 'Project field-study · Lab trial'], ['p', 'The agent can save selected research in this lab.'],
 ]]);
 recording.receive({structuredContent: {
-  view: 'recording', project: 'field-study', lab: null, recording: 'hooks_inactive',
-  hooks: {postToolUse: {enabled: true, trust: 'modified'}},
+  view: 'recording', project: 'field-study', lab: 'trial', recording: 'manual_only',
 }});
 assert.deepEqual(recording.text(), [[
-  ['h2', 'Research recording'], ['p', 'Project field-study'], ['p', 'Recording is inactive. Review the Naome hooks in Codex Settings.'],
+  ['h2', 'Research recording'], ['p', 'Project field-study · Lab trial'],
+  ['p', 'Automatic research is off. You can still ask the agent to save specific findings.'],
+]]);
+recording.receive({structuredContent: {
+  view: 'recording', project: 'field-study', lab: null, recording: 'lab_unselected',
+}});
+assert.deepEqual(recording.text(), [[
+  ['h2', 'Research recording'], ['p', 'Project field-study'], ['p', 'Choose a lab before collecting evidence.'],
 ]]);
 view.receive({});
 assert.equal(view.results.hidden, true);
@@ -105,14 +244,14 @@ assert.deepEqual(view.text(), [[['h2', 'Water temperature'], ['p', 'Für „coun
 
 view.receive({structuredContent: {source: 'codex_archive_receipts', records: [
   {record_id: root, title: 'Latest result', preview: 'Short preview', captured_at: '2026-11-30T12:00:00Z'},
-  {record_id: related, title: 'An earlier result'},
+  {record_id: related, title: 'An earlier result', preview: 'A readable summary.'},
 ]}, _meta: {
   'naome/research-details': {[root]: {summary: 'The full saved result.', review: {state: 'refuted_by_reading'}}},
-  'naome/research-summaries': {[related]: 'A readable summary from an older card.'},
 }});
 assert.deepEqual(view.text(), [
-  [['h2', 'Latest result'], ['p', 'The full saved result.'], ['p', 'Der vorliegende Messwert widerspricht dieser Aussage.']],
-  [['h2', 'An earlier result'], ['p', 'A readable summary from an older card.']],
+  [['h2', 'Widerlegt · Latest result'], ['p', 'Geprüfte Aussage The full saved result.'],
+    ['p', 'Der vorliegende Messwert widerspricht dieser Aussage.']],
+  [['h2', 'An earlier result'], ['p', 'A readable summary.']],
 ]);
 
 view.receive({structuredContent: {head, coverage: 'limited', hits: [
@@ -131,11 +270,6 @@ view.receive({structuredContent: {...receiptSearch, hits: [
 ]}});
 assert.deepEqual(view.text(), [[['h2', 'Bestätigtes Ergebnis'], ['p', 'Die Messung wurde wiederholt.']]]);
 assert.equal(view.notice.textContent, 'Durchsucht wurde nur Forschung, die über Codex gespeichert wurde.');
-view.receive({structuredContent: {head, coverage: 'complete', mode: 'lexical', fallback_reason: 'model_unavailable',
-  hits: [{record_id: root, subject: 'Bestätigtes Ergebnis', snippet: 'Die Messung wurde wiederholt.'}]}});
-assert.equal(view.notice.textContent, 'Die semantische Suche war nicht verfügbar. Gesucht wurde nach Stichwörtern.');
-view.receive({structuredContent: {head, coverage: 'index_incomplete', fallback_reason: 'model_unavailable', hits: []}});
-assert.equal(view.notice.textContent, 'Keine Forschungsergebnisse gefunden. Die semantische Suche war nicht verfügbar. Gesucht wurde nach Stichwörtern. Es kann weitere passende Forschungsergebnisse geben.');
 view.receive({isError: true, structuredContent: {display_error: true}});
 assert.equal(view.notice.textContent, 'Die Forschung konnte nicht geöffnet werden.');
 
@@ -163,9 +297,16 @@ question.receive({structuredContent: {
 assert.deepEqual(question.text(), [[
   ['h2', 'When did the bridge open?'],
   ['p', 'Check the original local register.'],
-  ['p', 'The register mentions the bridge without giving an opening date.'],
-  ['p', 'Die gemessenen Positionen lagen bei 4 und 8 mm.'],
+], [
+  ['h2', 'Noch offen'],
+  ['p', 'Die neue Bewertung lässt die Aussage offen.'],
   ['p', 'Aus früheren Bewertungen sind noch Punkte offen. Die vorhandenen Belege reichen noch nicht für eine belastbare Schlussfolgerung. Check the register against the dated edition.'],
+], [
+  ['h2', 'Ergebnis'],
+  ['p', 'The register mentions the bridge without giving an opening date.'],
+], [
+  ['h2', 'Beobachtung'],
+  ['p', 'Die gemessenen Positionen lagen bei 4 und 8 mm.'],
 ]]);
 assert.equal(question.notice.textContent, 'Ein Teil der Forschung ist in dieser Übersicht nicht verfügbar.');
 question.receive({structuredContent: {
@@ -182,9 +323,98 @@ question.receive({structuredContent: {
 assert.deepEqual(question.text(), [[
   ['h2', 'Wie stark driftet der Detektor?'],
   ['p', 'Wir vergleichen zwei Positionen.'],
+], [
+  ['h2', 'Beobachtung'],
   ['p', 'Die gemessenen Positionen lagen bei 4 und 8 mm.'],
 ]]);
 assert.equal(question.notice.textContent, 'Die Übersicht enthält direkt verknüpfte Forschung, die über Codex gespeichert wurde.');
+
+const methods = widget();
+const judgment = constructor => ({status: 'issued', calculation: {value: {type: 'term', args: [], constructor}}});
+methods.receive({structuredContent: {record_id: root, title: 'Calibration'},
+  _meta: {'naome/research-block': {record_id: root,
+    summary: 'The [survey](file:///home/research/private.json) measured 1/2 m/s. (/tmp/input.tsv) "C:\\lab\\data.csv"'}}});
+assert.deepEqual(methods.text(), [[['h2', 'Calibration'], ['p', 'The survey measured 1/2 m/s.']]]);
+methods.receive({structuredContent: {record_id: root, title: 'Archived report'},
+  _meta: {'naome/research-block': {record_id: root, assessment: {
+    report_unavailable: true, reported_standing: 'supported',
+  }}}});
+assert.deepEqual(methods.text(), [[
+  ['h2', 'Still open · Archived report'], ['p', 'Check the original assessment before using this result.'],
+]]);
+methods.receive({structuredContent: {record_id: root, title: 'Original report'},
+  _meta: {'naome/research-block': {record_id: root, assessment: {
+    assessment_status: 'native', reported_standing: 'supported', visible_reassessments: [related],
+  }}}});
+assert.deepEqual(methods.text(), [[
+  ['h2', 'Earlier assessment · Original report'], ['p', 'The assessment supports the claim.'],
+  ['p', 'This is an earlier assessment. A later one is available.'],
+]]);
+methods.receive({structuredContent: {hits: [{subject: 'Token use', snippet: 'The increase exceeded ten tokens.',
+  assessment_history: {limited_coverage: true, records: [
+    {kind: 'assessment', record_id: root, reported_standing: 'supported', visible_reassessments: [related]},
+    {kind: 'assessment', record_id: related, reported_standing: 'refuted', reassessed_from: root},
+    {kind: 'assessment', record_id: next, reported_standing: 'supported', reassessment_omitted: true},
+  ]}}]}});
+assert.deepEqual(methods.text(), [[
+  ['h2', 'Refuted · Token use'], ['p', 'Claim assessed The increase exceeded ten tokens.'],
+  ['p', 'The revised assessment contradicts the claim.'], ['p', 'Some of the assessment history may be missing.'],
+]]);
+methods.receive({structuredContent: {
+  view: 'question', record_id: root, head,
+  records: [
+    {record_id: root, kind: 'question', title: 'Does the change save tokens?'},
+    {record_id: related, kind: 'claim', text: 'improved'},
+    {record_id: id('a'), kind: 'assessment', reported_standing: 'unresolved', visible_reassessments: [next],
+      open_tasks: [{key: {code: 'check'}, message: 'Obsolete check.'}]},
+    {record_id: next, kind: 'assessment', reassessed_from: id('a'), assessment_scope: {target: related},
+      judgment: judgment('supported'), interpretations: {both: judgment('refuted')},
+      open_tasks: [{key: {code: 'compare-interpretations'}, message: 'internal_id'}]},
+    {record_id: id('b'), kind: 'occurrence'},
+  ],
+}, _meta: {'naome/question-content': {
+  [related]: {summary: 'The change saves tokens. ' + root + ' /Users/private/lab/input.json'},
+  [id('b')]: {measurement: {quantity: 'saving', value: '1/3', unit: 'ms'}},
+}}});
+assert.deepEqual(methods.text(), [[
+  ['h2', 'Does the change save tokens?'],
+], [
+  ['h2', 'Open conflict'],
+  ['p', 'Claim assessed The change saves tokens.'],
+  ['p', 'The revised assessment supports the claim. The interpretation “both” contradicts the claim.'],
+  ['p', 'Still to check. The methods gave different answers. Check why they disagree.'],
+], [
+  ['h2', 'Observation'],
+  ['p', 'The measured saving was 1/3 ms.'],
+]]);
+methods.receive({structuredContent: {record_id: root, title: 'Latency', summary: 'No raw codes.'},
+  _meta: {'naome/research-block': {record_id: root, summary: 'The comparison used a fixed budget.',
+    comparison: {criterion_met: false, tested: 2, registered: 2, observations: 4, use_range: 'Synthetic data only.'},
+    limits: 'One trial.', next_check: 'Repeat on a different workload.'}}});
+assert.deepEqual(methods.text(), [[
+  ['h2', 'Latency'], ['p', 'The comparison used a fixed budget.'], ['p', 'The registered criterion was missed.'],
+  ['p', 'The study recorded 4 observations across 2 of 2 registered tasks.'],
+  ['p', 'Synthetic data only.'], ['p', 'Limitation One trial.'], ['p', 'Next check Repeat on a different workload.'],
+]]);
+methods.receive({structuredContent: {record_id: root, title: 'Reachability'},
+  _meta: {'naome/research-block': {record_id: root, assessment: {
+    reported_standing: 'supported', synthesis: {calculation: judgment('unresolved').calculation},
+    open_tasks: [{key: {code: 'machine_transition_limit'}, message: 'machine_transition_limit'}],
+  }}}});
+assert.deepEqual(methods.text(), [[
+  ['h2', 'Still open · Reachability'],
+  ['p', 'The assessment supports the claim. The combined assessment leaves the claim open.'],
+  ['p', 'Still to check. The calculation stopped at its step limit.'],
+]]);
+methods.receive({structuredContent: {record_id: root, title: 'Token use'},
+  _meta: {'naome/research-block': {record_id: root, review: {state: 'needs_review'},
+    benchmark: {conditions: ['Base', 'Trial'], metrics: [{quantity: 'Input', unit: 'tokens', values: ['12', '10']}],
+      limits: 'Only one pair.'}}}});
+assert.deepEqual(methods.text(), [[
+  ['h2', 'Review needed'], ['p', 'A correction may affect this result. Check it before reuse.'],
+  ['p', 'Previous statement Token use'], ['p', 'Input · Base 12 tokens · Trial 10 tokens.'],
+  ['p', 'Limitation Only one pair.'],
+]]);
 
 question.deliver({id: 2, method: 'ui/resource-teardown'});
 assert.equal(question.results.hidden, true);

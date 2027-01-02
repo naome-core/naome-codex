@@ -1,6 +1,14 @@
 {
-  "protocol_version": "0.1.13",
-  "macos_arm64_sha256": "c43353c4904832893dad4d3b54d0642d219eff31af67f0bf099aaf50eda9b73e",
-  "windows_x64_sha256": "019ca4b0e53815a3c5fa365a8f9b5268386501d90c7e4e31a0adcf79868be037",
-  "linux_x64_sha256": "72d5be4e1063cb834ae90d6f0e668f7a93958e9028879be8db2f84298b7b7656"
+  "commit": "c6b023dd5a071a9ce87560721bd713bd8263b894",
+  "protocol_version": "0.1.21",
+  "specification_id": "1:1:bfd032bec41405f20ed41759abdf32977658d4294b68f1f2ab4478702286f9e8",
+  "profile": "1:1:48cbf2fa3d839164400f6baf3618033b5ab740a5a0d7a868a7ff347207b29546",
+  "executables": {
+    "aarch64-apple-darwin": "d0aa98e90991cc0b29f88ec18986c0702d53c865c8c53f23bea0a308d5d5a55f",
+    "x86_64-unknown-linux-gnu": "e883c40efa2012245a6b4d7b5f3ee02a8d914696d06473bab2f18e373c454479",
+    "x86_64-pc-windows-msvc": "ed8b05a3733e4a27310d2f1f2219b61f2b9a8c66eeea482eed6c1073aaba38da"
+  },
+  "macos_arm64_sha256": "b7b799ef1bd3d032ff301ce769878aef63752c3a27144c5c4d5c0064e117530a",
+  "linux_x64_sha256": "7d11c7afa59f748c47c9c13946e4168ef6863134b7c423701a54ed1833e95cd8",
+  "windows_x64_sha256": "c3d3e874f7713bc902ebd631512e5aff7f57874e12b326e00027daf7fab71b1d"
 }

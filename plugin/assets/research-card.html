@@ -21,34 +21,98 @@
     const results = document.getElementById('results');
     const records = document.getElementById('records');
     const notice = document.getElementById('notice');
+    const protocolVersion = __NAOME_CARD_PROTOCOL_VERSION__;
     const translations = {
       en: {
         title: 'Naome research',
         empty: 'No research found.',
         recordingTitle: 'Research recording',
+        verdict: {
+          observation: 'Observation', finding: 'Finding', newFinding: 'New finding', result: 'Result',
+          supported: 'Confirmed', refuted: 'Refuted', corrected: 'Corrected', notice: 'Correction notice',
+          conflict: 'Open conflict', unresolved: 'Still open', review: 'Review needed', earlier: 'Earlier assessment',
+          failed: 'Failed trial', hypothesis: 'Hypothesis', claim: 'Claim', limitation: 'Limitation', superseded: 'Earlier version',
+        },
+        basis: 'Basis for the assessment',
+        difference: 'What changed',
+        limits: 'Limitation',
+        next: 'Next check',
+        earlierClaim: 'Previous statement',
+        failedCheck: 'The measurement contradicts a condition used to check this result.',
+        oppositeCheck: 'The measurement supports the condition that the author marked as false.',
+        assessmentConflict: 'The cited assessment does not establish the author’s conclusion.',
+        missingCheck: 'The measurement could not confirm the requested condition.',
+        pendingCheck: 'The measurement check is still pending.',
+        earlierBasis: 'Original evidence',
+        correctionReason: 'Reason for the correction',
+        objection: 'Why this is disputed',
+        previousReading: 'Previously',
+        currentReading: 'Corrected value',
+        measurement: 'Measurement',
+        positions: (first, last) => 'Positions of ' + first + ' and ' + last,
+        threshold: (limit, above) => 'The ' + limit + ' limit was ' + (above ? 'exceeded' : 'not exceeded'),
+        undecided: limit => 'It is unclear whether the measurement exceeded ' + limit + '.',
+        unresolvedChange: 'The correction is disputed. The measurement remains unresolved.',
+        alternatives: 'Readings in dispute',
+        previousResult: 'Earlier conclusion',
+        affected: 'Affected statement',
+        newerResult: 'A later version of this finding is available.',
+        changedClaim: 'The corrected reading contradicts the original claim.',
+        unchangedClaim: 'The corrected reading still supports the claim.',
+        measured: 'Measured value',
+        condition: 'Claim assessed',
         destination: (project, lab) => lab ? 'Project ' + project + ' · Lab ' + lab : 'Project ' + project,
         recording: {
-          ready: 'Recording is ready for this turn.',
-          workspace_unenrolled: 'This workspace has no research project. Enroll it before collecting evidence.',
-          turn_unbound: 'Recording is inactive for this turn. Send a new message in the enrolled workspace.',
+          ready: 'The agent can save selected research in this lab.',
+          setup_approved: 'This workspace is approved. Local storage is prepared when you request recording or delivery.',
+          paused: 'Research recording and delivery are paused in local settings.',
+          read_only: 'This task is read-only. Research recording is paused.',
+          manual_only: 'Automatic research is off. You can still ask the agent to save specific findings.',
+          workspace_unenrolled: 'Enable research for this workspace in local settings before recording.',
+          turn_unbound: 'Codex could not confirm the workspace for this task.',
           lab_unselected: 'Choose a lab before collecting evidence.',
+          protocol_mismatch: `This plugin requires NAOME Protocol ${protocolVersion}. The local queue is retained.`,
+          archive_unsupported: `This archive is incompatible. Select a lab created with Protocol ${protocolVersion}.`,
           archive_unavailable: 'The selected archive is unavailable. Check its location before starting.',
-          hooks_partial: 'Command recording is ready. Some end-of-turn hooks are inactive.',
-          hooks_inactive: 'Recording is inactive. Review the Naome hooks in Codex Settings.',
-          hooks_unverified: 'Hook activity could not be verified. Check the Naome hooks in Codex Settings.'
         },
         failed: 'The research could not be opened.',
         searchLimited: 'More matching research may be available.',
         receiptMatches: 'Only research saved through Codex was searched.',
         receiptEmpty: 'No matches in research saved through Codex.',
         questionLimited: 'Some research is unavailable in this overview.',
+        moreResults: 'This overview shows a selection of the available findings.',
+        historyLimited: 'Some of the assessment history may be missing.',
+        unverified: 'This assessment could not be verified.',
+        unclassified: 'Check the original assessment before using this result.',
+        previous: 'This is an earlier assessment. A later one is available.',
         questionReceipts: 'This overview includes only directly linked research saved through Codex.',
-        keywordFallback: 'The search used keywords because semantic search was unavailable.',
-        claimOpen: 'This claim still needs review.',
+        assessment: 'The assessment',
+        anotherAssessment: 'Another assessment',
+        revised: 'The revised assessment',
+        synthesis: 'The combined assessment',
+        otherMethod: 'A second interpretation',
+        namedMethod: name => 'The interpretation “' + name + '”',
+        supported: 'supports the claim.',
+        refuted: 'contradicts the claim.',
+        unresolved: 'leaves the claim open.',
+        conflict: 'found conflicting evidence.',
+        methodConflict: 'The methods gave different answers. Check why they disagree.',
+        withdrawn: 'A source was withdrawn. The affected reasoning needs fresh evidence.',
+        open: 'Still to check.',
+        failedRun: 'The experiment did not finish successfully.',
+        tested: (tested, registered, observations) => 'The study recorded ' + observations + ' observations across '
+          + tested + ' of ' + registered + ' registered tasks.',
+        passed: 'The registered criterion was met.',
+        missed: 'The registered criterion was missed.',
+        repeat: text => 'Recheck when ' + text,
+        change: 'A correction may affect this result. Check it before reuse.',
+        incomplete: 'Some evidence could not be checked. The result remains open.',
         claimRefuted: 'The available measurement contradicts this claim.',
         tasks: 'Earlier assessments left these points open.',
         moreTasks: 'Further checks are still open.',
         taskSource: 'A source is still needed for one of the claims.',
+        taskBudget: 'The calculation stopped at its step limit.',
+        typeMismatch: 'The evidence and the method use incompatible data types.',
         taskEvidence: 'There is still too little evidence for a firm conclusion.',
         taskConflict: 'The conflicting findings still need to be reconciled.',
         scalar: (quantity, value, unit) => 'The measured ' + quantity + ' was ' + value + ' ' + unit + '.',
@@ -58,29 +122,92 @@
         title: 'Naome-Forschung',
         empty: 'Keine Forschungsergebnisse gefunden.',
         recordingTitle: 'Forschungsaufzeichnung',
+        verdict: {
+          observation: 'Beobachtung', finding: 'Erkenntnis', newFinding: 'Neue Erkenntnis', result: 'Ergebnis',
+          supported: 'Bestätigt', refuted: 'Widerlegt', corrected: 'Korrigiert', notice: 'Korrekturhinweis',
+          conflict: 'Offener Widerspruch', unresolved: 'Noch offen', review: 'Prüfung offen', earlier: 'Frühere Bewertung',
+          failed: 'Fehlversuch', hypothesis: 'Hypothese', claim: 'Aussage', limitation: 'Einschränkung', superseded: 'Frühere Fassung',
+        },
+        basis: 'Grundlage der Einschätzung',
+        difference: 'Was sich geändert hat',
+        limits: 'Einschränkung',
+        next: 'Nächste Prüfung',
+        earlierClaim: 'Bisherige Aussage',
+        failedCheck: 'Die Messung widerspricht einer Bedingung, die für dieses Ergebnis geprüft wurde.',
+        oppositeCheck: 'Die Messung bestätigt die Bedingung, die der Autor als widerlegt eingestuft hat.',
+        assessmentConflict: 'Die zitierte Prüfung belegt das Autorenurteil nicht.',
+        missingCheck: 'Die geprüfte Bedingung ließ sich mit dieser Messung nicht bestätigen.',
+        pendingCheck: 'Die Messung muss noch geprüft werden.',
+        earlierBasis: 'Bisherige Grundlage',
+        correctionReason: 'Grund der Korrektur',
+        objection: 'Warum die Korrektur umstritten ist',
+        previousReading: 'Bisher',
+        currentReading: 'Korrigierter Wert',
+        measurement: 'Messung',
+        positions: (first, last) => 'Positionen bei ' + first + ' und ' + last,
+        threshold: (limit, above) => 'Grenzwert von ' + limit + (above ? ' überschritten' : ' nicht überschritten'),
+        undecided: limit => 'Ob der Grenzwert von ' + limit + ' überschritten wurde, ist offen.',
+        unresolvedChange: 'Die Korrektur ist umstritten. Der Messwert bleibt offen.',
+        alternatives: 'Strittige Messwerte',
+        previousResult: 'Frühere Schlussfolgerung',
+        affected: 'Betroffene Aussage',
+        newerResult: 'Zu diesem Ergebnis liegt eine neuere Fassung vor.',
+        changedClaim: 'Die korrigierte Messung widerlegt die bisherige Aussage.',
+        unchangedClaim: 'Die korrigierte Messung stützt die Aussage weiterhin.',
+        measured: 'Messwert',
+        condition: 'Geprüfte Aussage',
         destination: (project, lab) => lab ? 'Projekt ' + project + ' · Labor ' + lab : 'Projekt ' + project,
         recording: {
-          ready: 'Die Aufzeichnung ist für diesen Turn bereit.',
-          workspace_unenrolled: 'Diesem Arbeitsordner ist kein Forschungsprojekt zugeordnet.',
-          turn_unbound: 'Dieser Turn zeichnet nicht auf. Sende eine neue Nachricht im zugeordneten Arbeitsordner.',
+          ready: 'Der Agent kann ausgewählte Forschung in diesem Labor speichern.',
+          setup_approved: 'Dieser Arbeitsordner ist freigegeben. Der lokale Speicher wird bei einer Aufzeichnung oder Zustellung eingerichtet.',
+          paused: 'Forschungsaufzeichnung und Zustellung sind in den lokalen Einstellungen pausiert.',
+          read_only: 'Diese Aufgabe ist schreibgeschützt. Die Forschungsaufzeichnung pausiert.',
+          manual_only: 'Automatische Forschung ist ausgeschaltet. Auf Wunsch kann der Agent einzelne Erkenntnisse speichern.',
+          workspace_unenrolled: 'Gib diesen Arbeitsordner in den lokalen Einstellungen frei, bevor du Forschung aufzeichnest.',
+          turn_unbound: 'Codex konnte den Arbeitsordner für diese Aufgabe nicht bestätigen.',
           lab_unselected: 'Wähle vor dem Versuch ein Labor aus.',
+          protocol_mismatch: `Dieses Plugin benötigt NAOME Protocol ${protocolVersion}. Die lokale Warteschlange bleibt erhalten.`,
+          archive_unsupported: `Dieses Archiv ist inkompatibel. Wähle ein Labor mit Protocol ${protocolVersion}.`,
           archive_unavailable: 'Das ausgewählte Archiv ist nicht erreichbar. Prüfe seinen Speicherort.',
-          hooks_partial: 'Die Befehlsaufzeichnung ist bereit. Ein Teil der Abschluss-Hooks ist inaktiv.',
-          hooks_inactive: 'Die Aufzeichnung ist inaktiv. Prüfe die Naome-Hooks in den Codex-Einstellungen.',
-          hooks_unverified: 'Der Zustand der Hooks ist unbekannt. Prüfe die Naome-Hooks in den Codex-Einstellungen.'
         },
         failed: 'Die Forschung konnte nicht geöffnet werden.',
         searchLimited: 'Es kann weitere passende Forschungsergebnisse geben.',
         receiptMatches: 'Durchsucht wurde nur Forschung, die über Codex gespeichert wurde.',
         receiptEmpty: 'Keine Treffer in der über Codex gespeicherten Forschung.',
         questionLimited: 'Ein Teil der Forschung ist in dieser Übersicht nicht verfügbar.',
+        moreResults: 'Diese Übersicht zeigt eine Auswahl der verfügbaren Ergebnisse.',
+        historyLimited: 'Ein Teil der bisherigen Bewertungen kann fehlen.',
+        unverified: 'Diese Bewertung ließ sich nicht verifizieren.',
+        unclassified: 'Prüfe die ursprüngliche Bewertung, bevor du dieses Ergebnis verwendest.',
+        previous: 'Zu dieser früheren Bewertung liegt eine neuere vor.',
         questionReceipts: 'Die Übersicht enthält direkt verknüpfte Forschung, die über Codex gespeichert wurde.',
-        keywordFallback: 'Die semantische Suche war nicht verfügbar. Gesucht wurde nach Stichwörtern.',
-        claimOpen: 'Diese Aussage muss noch geprüft werden.',
+        assessment: 'Die Bewertung',
+        anotherAssessment: 'Eine weitere Bewertung',
+        revised: 'Die neue Bewertung',
+        synthesis: 'Die gemeinsame Auswertung',
+        otherMethod: 'Eine weitere Auslegung',
+        namedMethod: name => 'Die Auslegung „' + name + '“',
+        supported: 'stützt die Aussage.',
+        refuted: 'widerspricht der Aussage.',
+        unresolved: 'lässt die Aussage offen.',
+        conflict: 'zeigt widersprüchliche Belege.',
+        methodConflict: 'Die Methoden kommen zu verschiedenen Ergebnissen. Die Ursache ist noch zu klären.',
+        withdrawn: 'Eine Quelle wurde zurückgezogen. Für die betroffene Begründung fehlen neue Belege.',
+        open: 'Noch zu prüfen.',
+        failedRun: 'Der Versuch konnte nicht erfolgreich abgeschlossen werden.',
+        tested: (tested, registered, observations) => 'Die Studie erfasste ' + observations + ' Beobachtungen zu '
+          + tested + ' von ' + registered + ' vorab festgelegten Aufgaben.',
+        passed: 'Das vorab festgelegte Kriterium wurde erfüllt.',
+        missed: 'Das vorab festgelegte Kriterium wurde verfehlt.',
+        repeat: text => 'Erneut prüfen bei ' + text,
+        change: 'Eine Korrektur kann das Ergebnis betreffen. Vor der Übernahme ist eine Prüfung nötig.',
+        incomplete: 'Ein Teil der Belege ließ sich nicht prüfen. Das Ergebnis bleibt offen.',
         claimRefuted: 'Der vorliegende Messwert widerspricht dieser Aussage.',
         tasks: 'Aus früheren Bewertungen sind noch Punkte offen.',
         moreTasks: 'Weitere Prüfungen stehen noch aus.',
         taskSource: 'Für eine Aussage fehlt noch eine Quelle.',
+        taskBudget: 'Die Berechnung hat die erlaubte Zahl an Schritten erreicht.',
+        typeMismatch: 'Die Datentypen von Beleg und Methode passen nicht zusammen.',
         taskEvidence: 'Die vorhandenen Belege reichen noch nicht für eine belastbare Schlussfolgerung.',
         taskConflict: 'Die widersprüchlichen Ergebnisse müssen noch geklärt werden.',
         scalar: (quantity, value, unit) => 'Für „' + quantity + '“ wurden ' + value + ' ' + unit + ' gemessen.',
@@ -91,7 +218,7 @@
       '--color-text-primary': 'color', '--color-text-secondary': 'color',
       '--color-border-secondary': 'color', '--font-sans': 'font-family', '--border-radius-lg': 'border-radius'
     };
-    const resultKinds = ['closure', 'derivation', 'claim', 'notice', 'occurrence'];
+    const resultKinds = ['claim', 'derivation', 'decision', 'closure', 'notice', 'occurrence'];
     let language = 'en';
     let ready = false;
     let currentResult;
@@ -108,24 +235,45 @@
     function prose(value) {
       if (typeof value !== 'string') return '';
       return value.replace(/\b1:[012]:[0-9a-f]{64}\b/gi, '').replace(/\[unavailable record\]/g, '')
-        .replace(/[ \t]{2,}/g, ' ').trim();
+        .replace(/\b[0-9a-f]{64}\b/gi, '')
+        .replace(/\b(?:supported_by_reading|refuted_by_reading|needs_review|no_known_correction|invalid_native|journal_and_snapshot|approved_snapshot)\b/g, '')
+        .replace(/\[([^\]]+)\]\((?:file:|https?:|[a-z]:[\\/]|[./~])[^)]*\)/gi, '$1')
+        .replace(/(?:^|[\s("'=])(?:(?:file|https?):\/\/|[a-z]:[\\/]|(?:\.\.?|~)?\/|[\w.-]+\/[\w.-]+\/)[^\s]+/gi, ' ')
+        .replace(/(?:^|[\s("'=])[\w.-]+[\\/](?:[\w.-]+[\\/])*[\w.-]+\.[\w]{1,10}\b[)"']?/g, ' ')
+        .replace(/\(\s*\)|\[\s*\]/g, ' ')
+        .replace(/[ \t]{2,}/g, ' ').replace(/\s+([,.!?])/g, '$1').trim();
     }
 
     function nativeProse(value) {
       const text = prose(value);
-      return /^[a-z0-9]+(?:[-_][a-z0-9]+)+$/i.test(text) ? '' : text;
+      return /^[a-z0-9]+(?:[-_][a-z0-9]+)+$/i.test(text)
+        || /^(?:native|issued|supported|refuted|unresolved|incomplete|unknown)$/i.test(text) ? '' : text;
     }
 
     function sentence(text) {
       return text.charAt(0).toUpperCase() + text.slice(1) + (/[.!?…]$/.test(text) ? '' : '.');
     }
 
+    function numeric(value) {
+      return typeof value === 'string' && /^-?\d+(?:(?:\.\d+)?(?:e[+-]?\d+)?|\/[1-9]\d*)$/i.test(value)
+        || Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value));
+    }
+
+    function readingText(reading, labels) {
+      const unit = prose(reading?.unit);
+      if (!unit) return '';
+      const withUnit = value => value + ' ' + unit;
+      if (Array.isArray(reading.positions) && reading.positions.length === 2 && reading.positions.every(numeric)) {
+        const [first, last] = reading.positions;
+        return String(first) === '0' ? withUnit(last) : labels.positions(withUnit(first), withUnit(last));
+      }
+      return numeric(reading.value) ? withUnit(reading.value) : '';
+    }
+
     function measurementText(reading, summary, title, labels) {
       const unit = prose(reading?.unit);
       if (!unit) return '';
-      const alreadyShown = (value) => [summary, title].some(text => text.includes(value));
-      const numeric = (value) => typeof value === 'string' && /^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(value)
-        || Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value));
+      const alreadyShown = value => [summary, title].some(text => text.includes(value));
       if (Array.isArray(reading.positions) && reading.positions.length === 2 && reading.positions.every(numeric)) {
         const [first, last] = reading.positions;
         return alreadyShown(first + ' ' + unit) && alreadyShown(last + ' ' + unit)
@@ -136,65 +284,253 @@
         ? labels.scalar(quantity, reading.value, unit) : '';
     }
 
-    function reviewText(state, labels) {
-      if (state === 'refuted_by_reading') return labels.claimRefuted;
-      return state === 'needs_review' || state === 'incomplete' ? labels.claimOpen : '';
-    }
-
     function taskText(task, labels) {
-      if (task?.code === 'establish-warrant') return labels.taskEvidence;
-      if (task?.code === 'adjudicate-conflict') return labels.taskConflict;
+      const code = task?.key?.code ?? task?.code;
+      if (code === 'establish-warrant') return labels.taskEvidence;
+      if (code === 'adjudicate-conflict') return labels.taskConflict;
+      if (code === 'compare-interpretations') return labels.methodConflict;
+      if (code === 'notice-withdraw') return labels.withdrawn;
+      if (code === 'machine_transition_limit') return labels.taskBudget;
+      if (code === 'incompatible_science_types') return labels.typeMismatch;
+      if (task?.message === 'argument under an admitted notice') return labels.change;
       if (task?.message === 'claim policy requires a source for this argument') return labels.taskSource;
-      return prose(task?.message);
+      return nativeProse(task?.message);
     }
 
-    function card({ title, summary, reading, review }, labels) {
-      const heading = prose(title);
-      const body = reading && /^Read from .+\.$/.test(summary) ? '' : prose(summary);
-      return { title: heading,
-        paragraphs: [body === heading ? '' : body, measurementText(reading, body, heading, labels),
-          reviewText(review, labels)].filter(Boolean) };
+    function assessmentCodes(row, labels, additional = false) {
+      if (row.assessment_status === 'invalid_native' || row.report_unavailable || row.assessment_status === 'external') return [];
+      const statements = [];
+      function add(name, judgment, standing, alreadyShown) {
+        const value = (judgment?.status === 'issued' || name === labels.synthesis) && judgment?.calculation?.value;
+        const term = value?.type === 'term' && value.args?.length === 0 && value.constructor;
+        const code = standing || term;
+        if (['supported', 'refuted', 'unresolved', 'conflict'].includes(code) && code !== alreadyShown) {
+          statements.push({code, text: name + ' ' + labels[code]});
+        }
+        return code;
+      }
+      const label = row.reassessed_from ? labels.revised : additional ? labels.anotherAssessment : labels.assessment;
+      const primary = add(label, row.judgment, row.reported_standing);
+      add(labels.synthesis, row.synthesis, null, primary);
+      for (const [name, judgment] of Object.entries(row.interpretations || {})) {
+        const label = nativeProse(name);
+        add(label ? labels.namedMethod(label) : labels.otherMethod, judgment);
+      }
+      return statements;
+    }
+
+    function latestReports(rows) {
+      const earlier = new Set(rows.map(row => row.reassessed_from).filter(Boolean));
+      return rows.filter(row => row.kind === 'assessment' && !earlier.has(row.record_id)
+        && !row.visible_reassessments?.length && !row.reassessment_omitted);
+    }
+
+    function assessmentSummary(rows, labels) {
+      const codes = new Set();
+      const paragraphs = rows.map((row, i) => {
+        if (row.assessment_status === 'invalid_native' || row.report_unavailable) {
+          codes.add('unresolved');
+          return row.report_unavailable ? labels.unclassified : labels.unverified;
+        }
+        const entries = assessmentCodes(row, labels, i > 0);
+        entries.forEach(entry => codes.add(entry.code));
+        return entries.map(entry => entry.text).join(' ');
+      });
+      const conflict = codes.has('conflict') || codes.has('supported') && codes.has('refuted');
+      const verdict = conflict ? 'conflict' : codes.has('unresolved') ? 'unresolved' : [...codes][0];
+      return {verdict, paragraphs};
+    }
+
+    function openWork(rows, labels) {
+      const tasks = rows.flatMap(row => [
+        ...(Array.isArray(row.open_tasks) ? row.open_tasks : []),
+        ...(Array.isArray(row.carried_open_tasks) ? row.carried_open_tasks : []),
+      ]);
+      const messages = new Set(tasks.map(task => taskText(task, labels)).filter(Boolean));
+      if (messages.has(labels.methodConflict)) messages.delete(labels.taskConflict);
+      if (messages.has(labels.withdrawn)) messages.delete(labels.change);
+      if (!messages.size) return '';
+      const parts = Array.from(messages).slice(0, 4).map(sentence);
+      if (messages.size > parts.length) parts.push(labels.moreTasks);
+      const carried = rows.some(row => row.carried_open_tasks?.length);
+      return (carried ? labels.tasks : labels.open) + ' ' + parts.join(' ');
+    }
+
+    function authoredVerdict(category, detail) {
+      if (category === 'observation' || category === 'measurement' || category === 'occurrence') return 'observation';
+      if (category === 'notice' || category === 'correction') return 'notice';
+      if (['hypothesis', 'claim', 'limitation'].includes(category)) return category;
+      if (category !== 'result' && category !== 'derivation') return '';
+      if (detail.outcome === 'descriptive') return nativeProse(detail.change) ? 'newFinding' : 'finding';
+      if (detail.outcome === 'inconclusive') return 'unresolved';
+      return ['supported', 'refuted'].includes(detail.outcome) ? detail.outcome : 'result';
+    }
+
+    function card({ title, summary, category, detail = {} }, labels) {
+      const reading = detail.measurement_display ?? detail.measurement;
+      const check = detail.reading_check;
+      const review = detail.review;
+      const earlier = detail.assessment?.visible_reassessments?.length || detail.assessment?.reassessment_omitted;
+      const reports = detail.assessment ? [detail.assessment] : latestReports(detail.assessment_history?.records ?? []);
+      const assessment = assessmentSummary(reports, labels);
+      const above = review?.state === 'supported_by_reading';
+      const refuted = review?.state === 'refuted_by_reading';
+      const checked = above || refuted;
+      const before = readingText(check?.previous, labels);
+      const now = readingText(check?.current, labels);
+      const unit = prose(check?.unit ?? check?.current?.unit);
+      const limit = numeric(check?.threshold) && unit ? check.threshold + ' ' + unit : '';
+      const corrected = before && now && !review?.limited_coverage && (checked || category !== 'claim');
+      const contested = check?.conflict || check?.objections?.length || review?.competing_replacements;
+      const uncertain = contested || !corrected && (review?.state === 'needs_review'
+        || review?.state === 'incomplete' || review?.limited_coverage);
+      const notice = category === 'notice' || category === 'correction';
+      let heading = nativeProse(title);
+      const body = reading && /^Read from .+\.$/.test(summary) ? '' : nativeProse(summary);
+      let verdict = assessment.verdict || authoredVerdict(category, detail);
+      const paragraphs = [];
+      const add = (text, label) => {
+        if (text && text !== heading && !paragraphs.some(item => (item.text ?? item) === text)) {
+          paragraphs.push(label ? {label, text} : text);
+        }
+      };
+      if (uncertain) {
+        verdict = contested ? 'conflict' : 'review';
+        // Never repeat a challenged conclusion in the headline as the current answer.
+        if (limit) {
+          add(labels.undecided(limit));
+        } else {
+          const previous = body || heading;
+          heading = '';
+          let warning = '';
+          if (review?.conflicting_assessment) warning = labels.assessmentConflict;
+          else if (review?.newer_assessment) warning = labels.previous;
+          else if (review?.failed_checks?.some(item => item.outcome === 'refuted')) warning = labels.failedCheck;
+          else if (review?.failed_checks?.some(item => item.outcome === 'supported')) warning = labels.oppositeCheck;
+          else if (review?.failed_checks?.length) warning = labels.missingCheck;
+          else if (review?.check_pending) warning = labels.pendingCheck;
+          add(contested ? labels.unresolvedChange : warning ||
+            (review?.state === 'incomplete' ? labels.incomplete : labels.change));
+          if (!notice) add(previous, labels.earlierClaim);
+        }
+        if (notice && !check?.reasons?.length) add(body, labels.correctionReason);
+        const alternatives = new Set((check?.alternatives ?? []).map(item => readingText(item, labels)).filter(Boolean));
+        if (alternatives.size > 1) add([...alternatives].join(' · '), labels.alternatives);
+        else if (!limit) add(measurementText(reading, body, heading, labels), labels.earlierClaim);
+      } else if (corrected || checked) {
+        verdict = corrected ? 'corrected' : above ? 'supported' : 'refuted';
+        if (limit && checked) heading = labels.threshold(limit, above);
+        else if (corrected) heading = nativeProse(check.current.quantity) || (notice ? labels.measurement : heading);
+        if (corrected) {
+          if (checked) add(above ? labels.unchangedClaim : labels.changedClaim);
+          paragraphs.push({before, now});
+        } else {
+          if (!limit) add(body, refuted ? labels.condition : '');
+          if (now && (limit || !body.includes(now))) add(now, labels.measured);
+          if (refuted && !limit) add(labels.claimRefuted);
+        }
+      } else {
+        if (detail.failed) verdict = 'failed';
+        if (earlier) verdict = 'earlier';
+        if (detail.superseded) verdict = 'superseded';
+        if (detail.superseded) add(labels.newerResult);
+        add(body, reports.length && verdict !== 'supported' ? labels.condition : '');
+        add(measurementText(reading, body, heading, labels));
+      }
+      if (detail.failed) add(labels.failedRun);
+      if (notice) add(nativeProse(detail.affected_summary), labels.affected);
+      add((check?.reasons ?? []).map(nativeProse).filter(Boolean).join('\n'), labels.correctionReason);
+      add((check?.objections ?? []).map(nativeProse).filter(Boolean).join('\n'), labels.objection);
+      if (!uncertain) {
+        add(nativeProse(detail.change), labels.difference);
+        if (!detail.change) add(nativeProse(detail.previous_summary), labels.previousResult);
+      }
+      add(nativeProse(detail.basis), uncertain ? labels.earlierBasis : labels.basis);
+      if (!checked && !uncertain) {
+        assessment.paragraphs.forEach(text => add(text));
+        if (earlier) add(labels.previous);
+      } else if (uncertain && review?.advisory) {
+        assessment.paragraphs.forEach(text => add(text, labels.earlierBasis));
+      }
+      if (!earlier) add(openWork(reports, labels));
+      if (detail.assessment_history?.limited_coverage) add(labels.historyLimited);
+      const study = detail.comparison;
+      if (study) {
+        if (typeof study.criterion_met === 'boolean') add(study.criterion_met ? labels.passed : labels.missed);
+        if ([study.tested, study.registered, study.observations].every(Number.isSafeInteger)) {
+          add(labels.tested(study.tested, study.registered, study.observations));
+        }
+        add(nativeProse(study.use_range));
+        if (nativeProse(study.reassess_when)) add(labels.repeat(sentence(nativeProse(study.reassess_when))));
+      }
+      const benchmark = detail.benchmark;
+      if (Array.isArray(benchmark?.metrics) && Array.isArray(benchmark.conditions)) {
+        for (const metric of benchmark.metrics) {
+          if (!Array.isArray(metric.values)) continue;
+          const values = benchmark.conditions.map((name, i) =>
+            [prose(name), prose(metric.values[i]), prose(metric.unit)].filter(Boolean).join(' '));
+          add(sentence(prose(metric.quantity) + ' · ' + values.join(' · ')));
+        }
+        add(prose(benchmark.limits), labels.limits);
+      }
+      add(nativeProse(detail.limits), labels.limits);
+      add(nativeProse(detail.next_check), labels.next);
+      return { title: heading, verdict, paragraphs };
     }
 
     function questionCard(data, savedContent, labels) {
       const question = data.records.find(record => record.record_id === data.record_id);
       if (!question) return [];
-      const summary = prose(savedContent?.[question.record_id]?.summary) || nativeProse(question.text);
+      const summary = nativeProse(savedContent?.[question.record_id]?.summary) || nativeProse(question.text);
       const overview = card({title: question.title, summary}, labels);
-      const used = new Set([overview.title, ...overview.paragraphs]);
-      const findings = [];
+      const records = data.records;
+      const reports = latestReports(records);
+      const superseded = new Set(records.filter(row => row.kind === 'derivation').flatMap(row => (row.inputs ?? [])
+        .filter(edge => edge.role === 'previous-version').map(edge => edge.target)));
+      const used = new Set([overview.title, summary]);
+      const answers = [];
+      const measurements = new Set();
+      const add = entry => {
+        if (entry.paragraphs.length || entry.title && !used.has(entry.title)) answers.push(entry);
+        used.add(entry.title);
+        for (const paragraph of entry.paragraphs) used.add(paragraph.text ?? paragraph);
+      };
+      const untargeted = reports.filter(row => !records.some(item => item.record_id === row.assessment_scope?.target));
+      for (const assessment of untargeted) add(card({detail: {assessment}}, labels));
       for (const kind of resultKinds) {
-        for (const row of data.records) {
-          if (row.kind !== kind) continue;
-          const content = savedContent?.[row.record_id];
-          const text = prose(content?.summary) || nativeProse(row.text);
-          const finding = card({summary: text, reading: content?.measurement}, labels).paragraphs;
-          if (!finding.length) continue;
-          const caveat = reviewText(row.review?.state, labels);
-          const narrative = [...finding.map(sentence), caveat].filter(Boolean).join(' ');
-          if (!used.has(narrative) && !used.has(text)) {
-            if (text) used.add(text);
-            used.add(narrative);
-            findings.push(narrative);
+        for (const row of records) {
+          if (row.kind !== kind || row.revised_by?.length || kind === 'derivation' && superseded.has(row.record_id)) continue;
+          const content = savedContent?.[row.record_id] ?? {};
+          const evaluations = reports.filter(item => item.assessment_scope?.target === row.record_id);
+          const detail = {...content, review: row.review ?? content.review};
+          if (evaluations.length) detail.assessment_history = {records: evaluations};
+          const text = nativeProse(content.summary) || nativeProse(row.authored_text) || nativeProse(row.text);
+          if (!text && !detail.measurement && !detail.reading_check && !evaluations.length) continue;
+          if (kind === 'occurrence' && measurements.has(row.record_id)) continue;
+          if (kind === 'occurrence' && text && used.has(text) && !detail.measurement) continue;
+          if (kind === 'notice' && used.has(text)) continue;
+          if (kind === 'claim' && detail.reading_check) {
+            for (const id of detail.reading_check.readings ?? []) measurements.add(id);
+            for (const edge of row.inputs ?? []) {
+              if (edge.role === 'reading' || edge.qualifier === 'initial-reading') measurements.add(edge.target);
+            }
+            if (detail.review?.reading) measurements.add(detail.review.reading);
           }
+          const entry = card({summary: text, category: content.category ?? kind, detail}, labels);
+          add(entry);
         }
       }
-      if (!findings.length) {
-        const plan = data.records.filter(row => row.kind === 'plan').map(row =>
-          prose(savedContent?.[row.record_id]?.summary) || nativeProse(row.text)
+      if (!answers.length) {
+        const plan = records.filter(row => row.kind === 'plan').map(row =>
+          nativeProse(savedContent?.[row.record_id]?.summary) || nativeProse(row.text)
         ).find(text => text && !used.has(text));
-        if (plan) findings.push(plan);
+        if (plan) overview.paragraphs.push(plan);
       }
-      overview.paragraphs.push(...findings.slice(0, 3));
-      const openTasks = [...new Set(data.records.flatMap(row =>
-        Array.isArray(row.carried_open_tasks) ? row.carried_open_tasks.map(task => taskText(task, labels)) : []
-      ).filter(Boolean))];
-      if (openTasks.length) {
-        const messages = openTasks.slice(0, 4).map(sentence);
-        if (openTasks.length > messages.length) messages.push(labels.moreTasks);
-        overview.paragraphs.push(labels.tasks + ' ' + messages.join(' '));
-      }
-      return [overview];
+      const priority = entry => ['conflict', 'review', 'corrected'].includes(entry.verdict) ? 0
+        : entry.verdict === 'observation' ? 2 : 1;
+      answers.sort((a, b) => priority(a) - priority(b));
+      if (answers.length > 4) overview.paragraphs.push(labels.moreResults);
+      return [overview, ...answers.slice(0, 4)];
     }
 
     function cardEntries(result, labels) {
@@ -213,32 +549,67 @@
       if (data.source === 'codex_archive_receipts' && Array.isArray(data.records)) {
         return data.records.map(record => {
           const detail = meta?.['naome/research-details']?.[record.record_id];
-          const summary = detail?.summary ?? meta?.['naome/research-summaries']?.[record.record_id] ?? record.preview;
-          return card({title: record.title, summary, reading: detail?.measurement_display ?? detail?.measurement,
-            review: detail?.review?.state}, labels);
+          const summary = detail?.summary ?? record.preview;
+          return card({title: record.title, category: record.category, summary, detail}, labels);
         });
       }
       if (Array.isArray(data.hits)) {
-        return data.hits.map(hit => card({title: hit.subject, summary: hit.snippet}, labels));
+        return data.hits.map(hit => {
+          const detail = {...hit, ...meta?.['naome/research-details']?.[hit.record_id]};
+          return card({title: hit.subject, category: detail.category ?? hit.kind,
+            summary: detail.summary ?? hit.snippet, detail}, labels);
+        });
       }
       const detail = meta?.['naome/research-block'];
       if (detail?.record_id !== data.record_id || typeof data.record_id !== 'string') return [];
-      return [card({title: data.title, summary: detail.summary ?? data.summary,
-        reading: detail.measurement_display ?? detail.measurement, review: detail.review?.state}, labels)];
+      return [card({title: data.title, category: data.category, summary: detail.summary ?? data.summary, detail}, labels)];
     }
 
-    function makeCard({ title, paragraphs }) {
-      const article = document.createElement('article');
-      article.className = 'naome-card';
-      if (title) {
-        const heading = document.createElement('h2');
-        heading.textContent = title;
+    function element(tag, text, className) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text) {
+        // Keep short quantities together without changing the saved or copied text.
+        const parts = text.split(/(\b\d[\d.,/]{0,11} [\p{L}°%µ][\p{L}\d/²³]{0,4})(?=[\s,.!?)]|$)/u);
+        if (parts.length === 1) node.textContent = text;
+        else parts.forEach((value, i) => {
+          if (!value) return;
+          const span = document.createElement('span');
+          if (i % 2) span.className = 'naome-quantity';
+          span.textContent = value;
+          node.append(span);
+        });
+      }
+      return node;
+    }
+
+    function makeCard({ title, verdict, paragraphs }, labels) {
+      const article = element('article', '', 'naome-card');
+      if (title || verdict) {
+        const heading = element('h2');
+        if (verdict) {
+          heading.append(element('span', labels.verdict[verdict], 'naome-verdict ' + verdict));
+          if (title) heading.append(element('span', ' · ', 'naome-separator'));
+        }
+        if (title) heading.append(element('span', title));
         article.append(heading);
       }
-      for (const paragraph of paragraphs) {
-        const body = document.createElement('p');
-        body.textContent = paragraph;
-        article.append(body);
+      for (const part of paragraphs) {
+        if (part.before) {
+          const values = element('div', '', 'naome-values');
+          for (const [label, value, tag] of [[labels.previousReading, part.before, 'del'], [labels.currentReading, part.now, 'strong']]) {
+            const row = element('p');
+            row.append(element('span', label + ' ', 'naome-label'), element(tag, value));
+            values.append(row);
+          }
+          article.append(values);
+        } else if (part.label) {
+          const body = element('p', '', 'naome-detail');
+          body.append(element('strong', part.label + ' ', 'naome-label'), element('span', part.text));
+          article.append(body);
+        } else {
+          article.append(element('p', part));
+        }
       }
       return article;
     }
@@ -247,9 +618,8 @@
       const labels = translations[language];
       const data = currentResult?.structuredContent;
       const cards = cardEntries(currentResult, labels).filter(entry => entry.title || entry.paragraphs.length);
-      records.replaceChildren(...cards.map(makeCard));
-      const limitedSearch = ['index_incomplete', 'limited'].includes(data?.coverage)
-        || data?.limited_coverage || data?.vector_budget_exhausted || data?.query_limited;
+      records.replaceChildren(...cards.map(entry => makeCard(entry, labels)));
+      const limitedSearch = data?.coverage === 'limited' || data?.limited_coverage;
       let message = '';
       if (currentResult?.isError) {
         if (data?.display_error) message = labels.failed;
@@ -257,9 +627,6 @@
         message = data.source === 'codex_archive_receipts' ? labels.questionReceipts : labels.questionLimited;
       } else if (Array.isArray(data?.hits) && data.source === 'codex_archive_receipts') {
         message = cards.length ? labels.receiptMatches : labels.receiptEmpty;
-      } else if (Array.isArray(data?.hits) && data.fallback_reason === 'model_unavailable') {
-        message = [cards.length ? '' : labels.empty, labels.keywordFallback, limitedSearch ? labels.searchLimited : '']
-          .filter(Boolean).join(' ');
       } else if (Array.isArray(data?.hits) && limitedSearch) {
         message = labels.searchLimited;
       } else if (data && !cards.length) {
@@ -292,7 +659,7 @@
     window.addEventListener('message', ({ source, data }) => {
       if (source !== window.parent || data?.jsonrpc !== '2.0') return;
       if (!ready && data.id === 1 && data.result) {
-        applyHostContext(data.result.hostContext ?? {});
+        applyHostContext({locale: globalThis.navigator?.language ?? 'en', ...data.result.hostContext});
         ready = true;
         send({ method: 'ui/notifications/initialized' });
         render();
@@ -314,7 +681,7 @@
     });
     new ResizeObserver(reportSize).observe(results);
     send({ id: 1, method: 'ui/initialize', params: {
-      appInfo: { name: 'Naome research', version: '0.1.0' },
+      appInfo: { name: 'Naome research', version: '0.4.0' },
       appCapabilities: { availableDisplayModes: ['inline'] },
       protocolVersion: '2026-01-26'
     } });

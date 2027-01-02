@@ -1,16 +1,15 @@
 {
   "name": "naome-codex",
-  "version": "0.1.24",
-  "description": "Create NAOME research projects and record evidence from enrolled Codex workspaces.",
+  "version": "0.4.0",
+  "description": "Find prior research, check evidence and preserve selected findings in local NAOME projects in Codex.",
   "license": "MIT",
   "skills": "./skills",
-  "hooks": "./hooks/hooks.json",
   "mcpServers": "./.mcp.json",
   "requires_local_executor": true,
   "interface": {
     "displayName": "Naome",
-    "shortDescription": "Create projects and record lab research",
-    "longDescription": "Create local research projects and record, search, and read evidence in their NAOME Protocol archives.",
+    "shortDescription": "Keep local research evidence",
+    "longDescription": "Find earlier findings, methods, sources and corrections in approved local research projects. Check original evidence and preserve selected results, including limitations and open questions. Recording requires local workspace approval. Sharing between projects is optional.",
     "developerName": "NAOME",
     "category": "Productivity",
     "capabilities": [
@@ -18,6 +17,13 @@
       "Write"
     ],
     "logo": "./assets/naome-logo.png",
-    "composerIcon": "./assets/naome-logo.png"
+    "composerIcon": "./assets/naome-logo.png",
+    "defaultPrompt": [
+      "Check whether this workspace is ready to record local research.",
+      "Find earlier measurements and corrections for the aperture selector in this project.",
+      "Show me a card for the most recent local research finding."
+    ],
+    "websiteURL": "https://github.com/naome-core/naome-codex",
+    "supportURL": "https://github.com/naome-core/naome-codex/issues"
   }
 }
