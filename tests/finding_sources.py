@@ -121,7 +121,8 @@ def usage_and_revision(root):
                 method="Read the register.", sources=["Register A", "Usage sheet"], observation="A mass of 2 g.")
     for bad in ({"source_index": 3}, {"wall_ms": -1}, {"unknown": 42}, {"input_tokens": True},
                 {"cached_input_tokens": 41}, {"reasoning_output_tokens": 6}, {"total_tokens": 44},
-                {"scope": ""}, {"attempts": 2**53}):
+                {"scope": ""}, {"attempts": 2**53}, {"not_applicable": ["wall_ms"]},
+                {"not_applicable": ["tool_calls", "tool_calls"]}, {"not_applicable": ["other"]}):
         assert lab.tool("record_finding", **args, costs={**costs, **bad}, error=True)
     old = lab.tool("record_finding", **args, costs=costs, detail="full")
     assert old["local_record"] and not old["pending_local"]
@@ -130,7 +131,14 @@ def usage_and_revision(root):
     assert all(usage[k] == v for k, v in costs.items()) and usage["usd_micros"] is None
     assert usage["tool_calls"] is None and usage["reasoning_output_tokens"] is None
     assert lab.cli("show", old["evidence_head"], reading)["fields"]["reported_costs"] == usage
-    assert lab.tool("record_finding", **args, costs=costs)["local_record"] == reading
+    compact = lab.tool("record_finding", **args, costs=costs)
+    assert compact["local_record"] == reading
+    coverage = compact["recording_coverage"]
+    assert coverage["plan"] == old["records"]["plan"] and coverage["plan_basis"] == "authored_description"
+    assert coverage["costs"] == {
+        "source_index": 2, "reported": ["attempts", "wall_ms", "input_tokens", "cached_input_tokens",
+                                       "output_tokens", "total_tokens"], "unknown_count": 3}
+    assert "view=evidence" in coverage["next_action"]
     final = dict(title=args["title"], continue_from=reading, summary="Recorded mass 2 g.", limits="One entry.")
     assert lab.tool("record_finding", **final, costs=costs, error=True)
     signed_off = lab.tool("record_finding", **final, detail="full")
@@ -141,6 +149,9 @@ def usage_and_revision(root):
                        change="Entry corrected.", observation="Erratum lists 8 g.", sources=["Register B"],
                        summary="Recorded mass 8 g.", limits="One revised entry.")
     second = updated["local_record"]
+    revised_coverage = updated["recording_coverage"]
+    assert revised_coverage == {"plan": coverage["plan"], "plan_basis": "retained",
+                                "costs": {"state": "not_reported"}}
     lab.start("reader")
     current = lab.snapshot()
     pair = lab.tool("inspect_research", view="evidence", record_id=first, against=[second], project_only=True)
@@ -160,6 +171,15 @@ def usage_and_revision(root):
     assert match["inspect_before_reuse"] and "snippet" not in match
     revised, = lab.tool("lookup_research", topic=second, project_only=True)["hits"]
     assert revised["corrects"] == [first]
+
+    lab.start("usage-limits")
+    unknown = lab.tool("record_finding", **args, costs={
+        "scope": "One manual reading with no API usage", "source_index": 2, "wall_ms": None,
+        "not_applicable": ["usd_micros"]})
+    assert unknown["recording_coverage"]["costs"] == {
+        "source_index": 2, "reported": [], "unknown_count": 8, "not_applicable": ["usd_micros"]}
+    usage = lab.cli("show", unknown["evidence_head"], unknown["local_record"])["fields"]["reported_costs"]
+    assert usage["wall_ms"] is None and usage["not_applicable"] == ["usd_micros"]
 
 
 if __name__ == "__main__":

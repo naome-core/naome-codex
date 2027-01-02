@@ -58,9 +58,12 @@ FINDING_FIELDS = {
     "costs": {"type": "object", "required": ["scope", "source_index"], "additionalProperties": False,
               "properties": {"scope": {**TEXT, "maxLength": 120},
                              "source_index": {"type": "integer", "minimum": 1, "maximum": 12},
+                             "not_applicable": {"type": "array", "items": {"enum": list(COST_COUNTERS)},
+                                                "minItems": 1, "uniqueItems": True},
                              **{k: {"type": ["integer", "null"], "minimum": 0} for k in COST_COUNTERS}},
               "description": "Optional reported work per observation. Give the scope including retries and a "
-                             "1-based citation in sources. Unknown counters are null. Never estimate."},
+                             "1-based citation in sources. Leave unknown counters null. List explicitly inapplicable "
+                             "counters in not_applicable. Never estimate."},
     "summary": {**TEXT, "description": "State the answer directly. Put supporting facts in observation."},
     "change": EVALUATION["properties"]["change"],
     "limits": {**TEXT, "description": "Material scope, uncertainty or contrary evidence."},
@@ -87,8 +90,14 @@ def reported_costs(costs, sources):
         raise ValueError("Give the cost scope and a 1-based source_index from the observation's sources.")
     values = {k: costs.get(k) for k in COST_COUNTERS}
     known = {k: v for k, v in values.items() if v is not None}
-    if not known or any(type(v) is not int or not 0 <= v < 2**53 for v in known.values()):
-        raise ValueError("Report at least one measured nonnegative safe integer. Leave unknown costs null.")
+    inapplicable = costs.get("not_applicable", [])
+    if "not_applicable" in costs and (not isinstance(inapplicable, list) or not inapplicable
+            or any(k not in COST_COUNTERS for k in inapplicable)
+            or len(set(inapplicable)) != len(inapplicable) or known.keys() & set(inapplicable)):
+        raise ValueError("List distinct cost counters that do not apply and have no numeric value.")
+    if (not (values.keys() & costs.keys() or inapplicable)
+            or any(type(v) is not int or not 0 <= v < 2**53 for v in known.values())):
+        raise ValueError("Report a measured cost, an explicit unknown, or an inapplicable counter.")
     for subset, total in (("cached_input_tokens", "input_tokens"), ("reasoning_output_tokens", "output_tokens"),
                           ("input_tokens", "total_tokens"), ("output_tokens", "total_tokens")):
         if subset in known and total in known and known[subset] > known[total]:
@@ -96,7 +105,21 @@ def reported_costs(costs, sources):
     if ({"input_tokens", "output_tokens", "total_tokens"} <= known.keys()
             and known["input_tokens"] + known["output_tokens"] != known["total_tokens"]):
         raise ValueError("Total tokens include input and output once. Keep cached and reasoning counts separate.")
-    return {"scope": costs["scope"].strip(), "source_index": costs["source_index"], **values}
+    return {"scope": costs["scope"].strip(), "source_index": costs["source_index"], **values,
+            **({"not_applicable": sorted(inapplicable)} if inapplicable else {})}
+
+
+def cost_coverage(costs):
+    """Describe the observation's author-reported ledger without interpreting effort."""
+    if not costs:
+        return {"state": "not_reported"}
+    reported = [k for k in COST_COUNTERS if costs.get(k) is not None]
+    inapplicable = costs.get("not_applicable", [])
+    coverage = {"source_index": costs["source_index"], "reported": reported,
+                "unknown_count": len(COST_COUNTERS) - len(reported) - len(inapplicable)}
+    if inapplicable:
+        coverage["not_applicable"] = inapplicable
+    return coverage
 
 
 def finding_fields(args):
@@ -448,6 +471,7 @@ def queue_finding(bridge, db, binding, fields, shared, assertion=None):
         observation = fields.get("observation") or earlier["fields"]["summary"]
         annotations = {"aliases": fields["aliases"]} if "aliases" in fields else {}
         links, heads, assessment = [], {}, None
+        definitions, typed_records, assessment_inputs = set(), set(), set()
         if fields.get("relation") == "correction":
             links.append({"role": "previous-version", "target": fields["continue_from"]})
         for record in fields["references"]:
@@ -463,6 +487,11 @@ def queue_finding(bridge, db, binding, fields, shared, assertion=None):
             doc = pin.document(record) if pin else None
             if doc:
                 heads[record] = pin.head
+                if doc["kind"] == "profile" and isinstance(doc["fields"].get("definition"), dict):
+                    definitions.add(record)
+                if (record in definitions or doc["kind"] == "plan" and linked(doc, "science-rule")
+                        or doc["kind"] == "derivation" and linked(doc, "method")):
+                    typed_records.add(record)
             if record in observations:
                 # Only capture_study's replayed, sealed observations qualify. Read the original
                 # standing at its native ID and check newer notices separately.
@@ -480,6 +509,8 @@ def queue_finding(bridge, db, binding, fields, shared, assertion=None):
                 if not assessment or assessment.get("report_unavailable"):
                     raise ValueError("Use a recognized native receipt with a readable claim and question.")
                 assessment["conflict"] = assessment_conflict(fields["outcome"], assessment)
+                if doc:
+                    assessment_inputs.update(linked(doc, "dependency"))
         if observations:
             fields["coverage"]["reported_results"] = dict(standings)
             review = shared.input_review(db, observations | dependencies)
@@ -555,7 +586,13 @@ def queue_finding(bridge, db, binding, fields, shared, assertion=None):
                 positions["check"] = append("claim", fields["title"], "Requested measurement check",
                                             [*context, ("reading", evidence), ("target", positions["result"])],
                                             slot="check-" + digest(assertion), proposed_assertion=assertion)
-        return positions, assessment
+        citation_coverage = {}
+        if definitions:
+            citation_coverage["definition_citations"] = sorted(definitions)
+        receipt_dependencies = typed_records & (dependencies | assessment_inputs)
+        if receipt_dependencies:
+            citation_coverage["receipt_dependencies"] = sorted(receipt_dependencies)
+        return positions, assessment, citation_coverage
 
 
 def finding_request(arguments):
@@ -577,7 +614,7 @@ def record_finding(bridge, db, binding, fields, assertion, detail):
     shared = bridge.shared_lab(binding)
     if not shared.targets:
         raise ValueError("Automatic research is disabled for this scope. Continue without recording.")
-    positions, assessment = queue_finding(bridge, db, binding, fields, shared, assertion)
+    positions, assessment, citation_coverage = queue_finding(bridge, db, binding, fields, shared, assertion)
     check = positions.pop("check", None)
     bridge.retry_pending(db, binding)
     records, artifacts = {}, []
@@ -622,10 +659,11 @@ def record_finding(bridge, db, binding, fields, assertion, detail):
                 reply["correction_review"] = finish_review(bridge, db, binding, reply["correction"], "correction")
             except BRIDGE_ERRORS:
                 reply["review_pending"] = True
+    usage = (prior["fields"].get("reported_costs") if isinstance(positions["evidence"], str)
+             else fields.get("costs"))
     if detail == "full" or not saved:
         reply["records"] = records
-        reply["reported_costs"] = (prior["fields"].get("reported_costs") if isinstance(positions["evidence"], str)
-                                   else fields.get("costs"))
+        reply["reported_costs"] = usage
         if artifacts:
             reply["artifacts"] = artifacts
     if fields["references"]:
@@ -646,6 +684,17 @@ def record_finding(bridge, db, binding, fields, assertion, detail):
             reply["reading_check"] = {"state": "not_started", "reason": "Await confirmed evidence before checking."}
     if saved and stage == "result":
         reply["verification"] = verification(bridge, db, binding, fields, shared, reply)
+    if saved and not reply["pending_local"] and detail == "compact" and archive_access(shared.active):
+        costs = cost_coverage(usage)
+        reply["recording_coverage"] = {
+            "plan": records["plan"],
+            "plan_basis": "retained" if isinstance(positions["plan"], str) else "authored_description",
+            "costs": costs,
+            **citation_coverage,
+        }
+        if costs.get("unknown_count"):
+            reply["recording_coverage"]["next_action"] = (
+                "If effort affects interpretation, inspect the cited cost source with inspect_research(view=evidence).")
     return reply
 
 

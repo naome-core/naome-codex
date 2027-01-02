@@ -65,6 +65,8 @@ def author(root):
                      summary="It exceeded 3 ms.", limits="One pulse.", outcome="supported",
                      artifacts=["run.csv"], references=[ids["rule"], check["receipt"]])
     assert prior["local_record"] and not prior["pending_local"]
+    assert prior["recording_coverage"]["definition_citations"] == [ids["rule"]]
+    assert "receipt_dependencies" not in prior["recording_coverage"]
     hit, = lab.tool("lookup_research", topic=prior["local_record"])["hits"]
     assert set(hit["references"]) == {ids["rule"], check["receipt"]}
     cited, = hit["cited_assessments"]

@@ -89,6 +89,10 @@ def plan_and_import(root):
     assert answer["verification"]["reported_results"] == {"supported": 1, "refuted": 1, "unresolved": 1}
     assert "open cases" in answer["verification"]["next_action"]
     assert set(answer["references"]) == {plan, rule, *[r["receipt"] for r in rows[:3]]}
+    recorded = answer["recording_coverage"]
+    assert recorded["definition_citations"] == [rule] and set(recorded["receipt_dependencies"]) == {rule, plan}
+    assert recorded["plan_basis"] == "authored_description" and recorded["plan"] != plan
+    assert recorded["costs"] == {"state": "not_reported"} and "next_action" not in recorded
     persisted = lab.cli("show", answer["evidence_head"], answer["local_record"])
     assert persisted["fields"]["evaluation"]["assessment"] == rows[0]["receipt"]
     assert set(targets(persisted, "references")) == set(answer["references"])
@@ -104,6 +108,8 @@ def plan_and_import(root):
                       summary="Same result.", limits="One repeat.", outcome="supported")
     assert follow["verification"]["plans"][0]["record_id"] == plan
     assert follow["references"] == [aliased["local_record"]]
+    assert follow["recording_coverage"] == {
+        "plan": aliased["recording_coverage"]["plan"], "plan_basis": "retained", "costs": {"state": "not_reported"}}
     assert lab.tool("record_finding", error=True, **finding(study_head=result["head"], assessment=rows[3]["receipt"]))
     notice = lab.put("notice", {"reason": "Calibration under review."}, [link("target", saved["ids"]["unit"])])
     lab.snapshot()
