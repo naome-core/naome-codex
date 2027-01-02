@@ -99,10 +99,12 @@ def exercise(root, codex, server, *, portable=False, package=None, wait_for_tool
     # Qualify tool behavior with Codex waiting for the server handshake.
     # Default startup latency is a separate host observation.
     readiness = "mcp_optional_startup_grace_ms=0\n" if wait_for_tools else ""
+    # A fresh Windows profile needs a sandbox backend for the requested workspace-write mode.
+    windows_sandbox = "\n[windows]\nsandbox='unelevated'\n" if os.name == "nt" else ""
     (codex_home / "config.toml").write_text(
         readiness + "model='gpt-5.4'\nmodel_provider='fixture'\n[model_providers.fixture]\nname='Fixture'\n"
         f"base_url='http://127.0.0.1:{server.server_port}/v1'\nwire_api='responses'\n"
-        "supports_websockets=false\n[analytics]\nenabled=false\n" + "".join(trust))
+        "supports_websockets=false\n[analytics]\nenabled=false\n" + "".join(trust) + windows_sandbox)
     env = {k: os.environ[k] for k in ("PATH", "SystemRoot", "COMSPEC", "PATHEXT", "TMP", "TEMP", "TMPDIR")
            if k in os.environ}
     # The non-Git fallback must use the exact host version being tested.
@@ -135,11 +137,14 @@ def exercise(root, codex, server, *, portable=False, package=None, wait_for_tool
                         "Investigate slow search in this project.",
                         cwd=root / project)
         assert server.requests, output[-1500:]
+        request = server.requests[0]
+        metadata = json.loads(request.get("client_metadata", {}).get("x-codex-turn-metadata", "{}"))
+        assert metadata.get("sandbox_mode") == sandbox, (
+            "Codex selected a different sandbox mode", sandbox, metadata.get("sandbox_mode"))
         assert len(server.groups) == 1, (f"Expected one NAOME tool group in the first request for {project}, "
                                          f"got {len(server.groups)}. No calls issued. {last_stderr}")
         group, = server.groups
         assert len(server.requests) == len(calls) + 1, output[-1500:]
-        request = server.requests[0]
         assert "naome-lab-research" in json.dumps(request["input"])
         assert "lookup_research" in group["description"] and "record_finding" in group["description"]
         assert "project_only" in group["description"] and "research_status" in group["description"]
@@ -175,6 +180,8 @@ def exercise(root, codex, server, *, portable=False, package=None, wait_for_tool
         assert not journal.exists() and not list(home.rglob("evidence.nao"))
 
     def check_reading(saved):
+        assert saved.get("local_record") and saved.get("pending_local") == 0 and "records" in saved, (
+            "Expected a confirmed finding before using its reading", sorted(saved))
         references = saved["records"]
         return {"category": "claim", "assertion": {"difference_above": 1, "unit": "builds"},
                 "inputs": [{"role": "reading", "target": references["evidence"]},
