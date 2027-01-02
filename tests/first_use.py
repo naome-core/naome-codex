@@ -83,7 +83,7 @@ def first_use(p):
     assert p.status("only-diagnostics")["recording"] == "setup_approved"
     assert p.lookup("one")["reason"] == "setup_approved"
     assert p.config.read_bytes() == before and list(p.home.iterdir()) == [p.config]
-    p.retry("one")
+    finish_setup(p, "one")
     result = p.lookup("one")
     assert result["automatic_research"] and not result["hits"] and result["archive_access"], result
     first = result["project"]
@@ -341,6 +341,45 @@ def legacy_managed(p):
     assert {path: path.read_bytes() for path in p.home.rglob("*") if path.is_file()} == before
 
 
+def finish_setup(p, chat):
+    for _ in range(3):
+        progress = p.retry(chat)
+        retry = progress.get("local_retry")
+        if not retry:
+            return
+        assert p.status(chat)["recording"] == "setup_approved" and "unavailable or timed out" in retry, (
+            "Unexpected setup response", sorted(progress), p.status(chat)["recording"]
+        )
+    raise AssertionError("The approved archive is still initializing after three CLI timeouts.")
+
+
+def interrupted_readiness(p):
+    marker = p.home.parent / "delayed-status"
+    runtime = instrument_cli(p.home.parent / "slow-readiness.py",
+        "import time\n"
+        "from pathlib import Path\n"
+        f"marker = Path({str(marker)!r})\n"
+        "if sys.argv[4] == 'status' and Path(sys.argv[2]).parent.name.startswith('.init-') and not marker.exists():\n"
+        "    marker.touch()\n"
+        "    time.sleep(2.4)\n"
+        "    sys.exit(1)\n")
+    p.edit({"nao": str(runtime)})
+    p.approve()
+    first = p.retry("setup")
+    assert marker.is_file() and "unavailable or timed out" in first.get("local_retry", ""), sorted(first)
+    reserved, = p.settings()["projects"].values()
+    directory = Path(reserved["lab"])
+    assert reserved["managed_archive"]["initializing"] and not (directory / "evidence.nao").exists()
+    status = p.status("setup")
+    recall = p.lookup("setup")
+    assert status["recording"] == "setup_approved" and recall["coverage"] == "unavailable" and not recall["hits"]
+    assert p.settings()["projects"] == {status["project"]: reserved}
+    finish_setup(p, "setup")
+    activated, = p.settings()["projects"].values()
+    assert Path(activated["lab"]) == directory and (directory / "evidence.nao").is_file()
+    assert "initializing" not in activated["managed_archive"] and p.status("setup")["recording"] == "ready"
+
+
 def interrupted_setup(p):
     # The first visit happened while the explicitly selected CLI was offline.
     binary = p.home / Path(NAO).name
@@ -465,7 +504,8 @@ def distinct_studies(p):
 def main():
     with tempfile.TemporaryDirectory(prefix="naome-auto-") as tmp:
         for case in (first_use, parallel, routing, recovery, queued_records, boundaries, existing_profile,
-                     legacy_managed, interrupted_setup, incompatible_runtime, interrupted_reservation, distinct_studies, method_identity):
+                     legacy_managed, interrupted_readiness, interrupted_setup, incompatible_runtime,
+                     interrupted_reservation, distinct_studies, method_identity):
             case(Profile(Path(tmp).resolve() / case.__name__))
             print("PASS:", case.__name__)
 

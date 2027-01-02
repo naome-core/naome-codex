@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
-from integration import metadata, value
+from integration import instrument_cli, metadata, value
 from native_lab import Lab, link
 
 FINDING = dict(detail="full", title="Decoder field evidence", question="When did the stream change?",
@@ -22,6 +22,25 @@ FINDING = dict(detail="full", title="Decoder field evidence", question="When did
 
 def sha(raw):
     return hashlib.sha256(raw).hexdigest()
+
+
+def delivery_state(reply):
+    retry = None
+    if "local_retry" in reply:
+        retry = "cli_unavailable_or_timed_out" if "unavailable or timed out" in reply["local_retry"] else "other"
+    return {"pending_findings": reply["pending_findings"], "pending_snapshots": reply.get("pending_snapshots", 0),
+            "retry": retry, "rejected": "local_rejection" in reply}
+
+
+def finish_findings(lab):
+    states = []
+    for _ in range(6):
+        state = delivery_state(lab.tool("retry_research_delivery", findings_only=True))
+        states.append(state)
+        assert not state["rejected"] and state["retry"] != "other", states
+        if not state["pending_findings"] and not state["pending_snapshots"]:
+            return
+    raise AssertionError(f"Verified readback is still pending after bounded delivery: {states}")
 
 
 def readback(lab, head, result, expected):
@@ -415,14 +434,23 @@ def comparison_files(root):
     assert not waiting["local_record"] and waiting["pending_local"] == 20
     for name in files:
         (lab.workspace / name).unlink()
+    # Sixteen captures cannot finish in one delivery slice when each process needs this much startup time.
+    slow = instrument_cli(root / "slow-file-delivery.py",
+                          "import time\nif sys.argv[4] == 'capture': time.sleep(.16)\n")
+    lab.save(executable=slow)
+    partial = delivery_state(lab.tool("retry_research_delivery", findings_only=True))
+    assert partial["pending_findings"] == 1 and not partial["rejected"] and partial["retry"] != "other", partial
     lab.save()
-    assert lab.tool("retry_research_delivery", findings_only=True)["pending_findings"] == 0
-    hit = lab.tool("lookup_research", topic="procedure-15.py", detail="full")["hits"][0]
+    finish_findings(lab)
+    hit, = lab.tool("lookup_research", topic="procedure-15.py", detail="full")["hits"]
     assert [a["file"] for a in hit["artifacts"]] == files
     readback(lab, hit["evidence_head"], {"records": {"evidence": hit["evidence"]}, "artifacts": hit["artifacts"]},
              list(payloads.values()))
     history = lab.tool("inspect_research", view="evidence", record_id=hit["record_id"])
     assert len(history["findings"][0]["artifacts"]) == 16
+    with closing(sqlite3.connect(lab.env["NAOME_CODEX_STATE"])) as db:
+        assert db.execute("SELECT COUNT(*) FROM queued_payload").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM pending_context").fetchone()[0] == 0
 
 
 def pending_sources(root):
@@ -449,7 +477,7 @@ def pending_sources(root):
         assert db.execute("SELECT COUNT(*) FROM pending_context").fetchone()[0] == 18
         assert {row[0] for row in db.execute("SELECT bytes FROM queued_payload")} == {b"old\n", b"assert 1\n"}
     lab.save()
-    assert lab.tool("retry_research_delivery", findings_only=True)["pending_findings"] == 0
+    finish_findings(lab)
     hit, = lab.tool("lookup_research", topic="run.log", detail="full")["hits"]
     readback(lab, hit["evidence_head"], {"records": {"evidence": hit["evidence"]}, "artifacts": hit["artifacts"]},
              [b"old\n", b"assert 1\n"])
